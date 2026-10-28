@@ -6,7 +6,7 @@ import {ApiService} from '../server/service.js';
 import {probeRuntime} from '../server/db.js';
 it('fails the active authority tripwire when forbidden operations succeed and caches health probes',async()=>{
  let queries=0;
- const db={query:async(sql:string)=>{queries++;if(sql.startsWith('SELECT session_user'))return {rows:[{session_user:'civicbid_app',current_user:'civicbid_app',rolsuper:false,rolcreaterole:false,rolcreatedb:false,rolinherit:false,rolbypassrls:false}]};if(sql.includes('AS member'))return {rows:[{member:false}]};return {rows:[]};},release:()=>{}};
+ const db={query:async(sql:string)=>{queries++;if(sql.startsWith('SELECT session_user'))return {rows:[{session_user:'civicbid_app',current_user:'civicbid_app',rolsuper:false,rolcreaterole:false,rolcreatedb:false,rolinherit:false,rolbypassrls:false}]};if(sql.includes('AS member'))return {rows:[{member:false}]};if(sql.includes('pg_auth_members'))return {rows:[{n:0}]};return {rows:[]};},release:()=>{}};
  const probe=await probeRuntime(db as unknown as pg.PoolClient);expect(probe.attempted).toBe(2);expect(probe.restricted).toBe(false);
  const pool={connect:async()=>db} as unknown as pg.Pool;
  const service=new ApiService(pool,{}),server=createServer((req,res)=>{void service.handle(req,res);});

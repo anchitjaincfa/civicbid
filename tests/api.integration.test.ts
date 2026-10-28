@@ -103,7 +103,13 @@ describe.skipIf(!configured&&!process.env.CI)('PostgreSQL-backed API and authori
   const p=await request('workspace','POST',{expectedRevision:ws.revision,command:{type:'profile',profile}},ws.key);expect(p.status).toBe(200);ws={...p.data,key:ws.key};
   ws=await addBid(ws);const bidId=ws.bids[0].id;
   const estimate=emptyEstimate();estimate.lines=[{id:'labor',item:'1',description:'Fixture labor',category:'labor',quantityMilli:8000,unitCents:10000,burdenBps:0}];estimate.wage={...estimate.wage,required:'no',reason:'Test fixture only: explicit applicability review'};
-  for(const c of [{type:'estimate',estimate},{type:'decision',decision:'bid',reason:'Reviewed fixture'},{type:'reviewRequirements'},{type:'reviewItems',reviewed:true},{type:'checkSource'},{type:'approve'}] as BidCommand[])ws=await command(ws,bidId,c);
+  for(const c of [{type:'estimate',estimate},{type:'decision',decision:'bid',reason:'Reviewed fixture'},{type:'reviewRequirements'},{type:'reviewItems',reviewed:true},{type:'checkSource'}] as BidCommand[])ws=await command(ws,bidId,c);
+  const oldPreview=await request('packet&bidId='+bidId+'&mode=draft','GET',undefined,ws.key),unchangedBidRevision=ws.bids[0].revision;
+  const changedProfile={...ws.workspace.profile,contactName:'Updated after bid preview'};
+  const profileWrite=await request('workspace','POST',{expectedRevision:ws.revision,command:{type:'profile',profile:changedProfile}},ws.key);expect(profileWrite.status).toBe(200);ws={...profileWrite.data,key:ws.key};expect(ws.bids[0].revision).toBe(unchangedBidRevision);
+  const staleApproval=await request('bid','POST',{bidId,expectedRevision:unchangedBidRevision,command:{type:'approve',expectedManifestHash:oldPreview.data.hash}},ws.key);expect(staleApproval.status).toBe(409);expect((await owner.query('SELECT 1 FROM approval_records WHERE workspace_id=$1',[ws.workspaceId])).rowCount).toBe(0);
+  const currentPreview=await request('packet&bidId='+bidId+'&mode=draft','GET',undefined,ws.key);expect(currentPreview.data.hash).not.toBe(oldPreview.data.hash);
+  ws=await command(ws,bidId,{type:'approve',expectedManifestHash:currentPreview.data.hash});
   const approval=ws.approvalRecords[0];expect(approval).toBeTruthy();expect(approval.artifacts).toEqual([]);expect(ws.bids[0].data.approvalId).toBe(approval.id);
   const packet=await request('packet&bidId='+bidId+'&mode=approved','GET',undefined,ws.key);expect(packet.data.mode).toBe('approved');expect((await digestArtifacts(packet.data.artifacts)).hash).toBe(approval.manifestHash);
   const raceRevision=ws.bids[0].revision;
@@ -125,7 +131,7 @@ describe.skipIf(!configured&&!process.env.CI)('PostgreSQL-backed API and authori
  });
  it('keeps copied samples sticky and blocks real approval',async()=>{
   const ws=await create('Copied sample',true);expect(ws.workspace.synthetic).toBe(true);expect(ws.bids).toHaveLength(3);expect(ws.bids.every(b=>b.data.synthetic)).toBe(true);
-  const b=ws.bids[0];expect((await request('bid','POST',{bidId:b.id,expectedRevision:b.revision,command:{type:'approve'}},ws.key)).status).toBe(403);
+  const b=ws.bids[0];expect((await request('bid','POST',{bidId:b.id,expectedRevision:b.revision,command:{type:'approve',expectedManifestHash:'0'.repeat(64)}},ws.key)).status).toBe(403);
   const packet=await request('packet&bidId='+b.id,'GET',undefined,ws.key);expect(packet.data.mode).toBe('draft');expect(packet.data.artifacts[0].content).toContain('SAMPLE');
  });
  it('serializes concurrent owner revocation without losing the last owner',async()=>{
@@ -145,6 +151,32 @@ describe.skipIf(!configured&&!process.env.CI)('PostgreSQL-backed API and authori
   const tombstone=await owner.query("SELECT 1 FROM purge_tombstones WHERE workspace_hash=encode(sha256(convert_to($1::text,'UTF8')),'hex')",[expired.workspaceId]);expect(tombstone.rowCount).toBe(1);
   const functions=await owner.query("SELECT count(*)::int AS n FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname='purge_expired_workspaces'");expect(functions.rows[0].n).toBe(1);
   const publicExec=await owner.query("SELECT count(*)::int AS n FROM pg_proc p,LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE p.oid='public.purge_expired_workspaces()'::regprocedure AND a.grantee=0 AND a.privilege_type='EXECUTE'");expect(publicExec.rows[0].n).toBe(0);
+ });
+ it('bounds workspace writes and preserves security revocation and deletion',async()=>{
+  const ws=await create('Write quota fixture'),view=await request('key-create','POST',{role:'viewer',label:'Revocable'},ws.key),viewerId=view.data.keys.find((k:{role:string})=>k.role==='viewer').id;
+  const window=new Date(testNow);window.setUTCMinutes(0,0,0);
+  await owner.query('INSERT INTO request_buckets(bucket,window_start,count) VALUES($1,$2,300) ON CONFLICT(bucket,window_start) DO UPDATE SET count=300',['write:'+ws.workspaceId,window.toISOString()]);
+  const write=await request('workspace','POST',{expectedRevision:ws.revision,command:{type:'rename',name:'Rejected'}},ws.key);expect(write.status).toBe(429);expect(write.data.code).toBe('WRITE_LIMIT');
+  const count=await owner.query('SELECT count FROM request_buckets WHERE bucket=$1',['write:'+ws.workspaceId]);expect(count.rows[0].count).toBe(300);
+  expect((await request('key-revoke','POST',{id:viewerId},ws.key)).status).toBe(200);
+  expect((await request('delete','POST',{confirm:'DELETE'},ws.key)).status).toBe(200);
+ });
+ it('rejects new frozen packet growth beyond the workspace quota atomically',async()=>{
+  let ws=await addBid(await create('Frozen quota fixture'));const bid=ws.bids[0],now=testNow;
+  const {randomUUID}=await import('node:crypto');
+  for(let i=0;i<5;i++){
+   const id=randomUUID(),record={id,bidId:bid.id,manifestHash:String(i).repeat(64),manifest:[],artifacts:[{path:'fixture.txt',content:'x'.repeat(1700000),mime:'text/plain'}],canonicalVersion:'v1',algorithm:'SHA-256',actorId:ws.actorId,approvedAt:now,expiresAt:now,workspaceRevision:0,bidRevision:0,snapshotIds:[],dueAtUtc:'',deadlineVerified:false};
+   await owner.query('INSERT INTO approval_records(id,workspace_id,bid_id,manifest_hash,data,created_at) VALUES($1,$2,$3,$4,$5,$6)',[id,ws.workspaceId,bid.id,record.manifestHash,JSON.stringify(record),now]);
+  }
+  const r=await request('bid','POST',{bidId:bid.id,expectedRevision:bid.revision,command:{type:'narrative',text:'Should roll back'}},ws.key);expect(r.status).toBe(413);expect(r.data.code).toBe('FROZEN_STORAGE_LIMIT');
+  const persisted=await owner.query('SELECT revision,data FROM bids WHERE workspace_id=$1 AND id=$2',[ws.workspaceId,bid.id]);expect(persisted.rows[0].revision).toBe(bid.revision);expect(persisted.rows[0].data.narrative).toBe('');
+ });
+ it('caps total cloud workspaces before creating more stored data',async()=>{
+  const {randomUUID}=await import('node:crypto'),seeded:string[]=[];const current=await owner.query('SELECT count(*)::int AS n FROM workspaces');
+  try{
+   for(let i=current.rows[0].n;i<20;i++){const id=randomUUID();seeded.push(id);createdIds.push(id);await owner.query("INSERT INTO workspaces(id,data,revision,created_at,updated_at,expires_at) VALUES($1,$2,0,now(),now(),now()+interval '90 days')",[id,JSON.stringify(emptyWorkspace('Cap fixture'))]);}
+   const r=await request('create','POST',{name:'Beyond deployment cap'});expect(r.status).toBe(429);expect(r.data.code).toBe('WORKSPACE_CAP');expect((await owner.query('SELECT count(*)::int AS n FROM workspaces')).rows[0].n).toBe(20);
+  }finally{for(const id of seeded)await owner.query('DELETE FROM workspaces WHERE id=$1',[id]);}
  });
  it('throttles the shared creation bucket and expires workspace access on delete',async()=>{
   const ws=await create('Deletion fixture');const deleted=await request('delete','POST',{confirm:'DELETE'},ws.key);expect(deleted.status).toBe(200);expect((await request('read','GET',undefined,ws.key)).status).toBe(401);

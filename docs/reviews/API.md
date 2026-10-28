@@ -162,3 +162,120 @@ Re-review once B1/B2 CI is green. The rest of the authorization, CAS, and atomic
 ## Verification status
 
 Remote integrated CI and focused Claude re-review pending at this commit. No local project source/dependency/build files were created.
+
+
+## Actual focused Claude re-review
+
+Session 97958fbd-b24c-425d-88c9-db787a72fca7; exact fixed backend c726c8345a3228ccfaed779127e72b9ae399fbd0 reviewed with tool-disabled no-persistence Claude. Actual response:
+
+# CivicBid API re-review at c726c834
+
+**Verdict: conditional GO.** B1–M5 hold up against this code. The SCRAM verifier format and derivation are correct, grants match every statement the service issues, the guard and cascade logic is sound, and the throttles still work when a rejected request rolls back its own counter increment. Release depends on full CI passing, on the two must-fixes below, and on the two release preconditions.
+
+## Must-fix (small, before release)
+
+**1. `history()` reads snapshots without `ORDER BY`** (`server/service.ts`, `history`)
+
+- The other three history queries are ordered; the snapshots query is not.
+- Snapshots have a `UNIQUE(workspace_id,bid_id,id)` index, so the planner can return them in random-UUID order. After `ANALYZE` it can switch between a heap scan and an index scan, which changes the order.
+- The same array feeds `applyBidCommand` (at approve time), `buildArtifacts`/`digestArtifacts`, `evaluateReadiness` and `currentApproval`. If anything downstream depends on array order, a plan flip produces a false "Packet content changed after approval" or a different manifest.
+- Fix: add `ORDER BY created_at,id`. It costs nothing and removes the dependency.
+
+**2. Packet `approvalId` comes from `a`, but approval is decided by `validApproval`** (`act('packet')`)
+
+- `approved` is gated on `currentApproval(...)`, but the response returns `a!.id`, where `a` is looked up by `b.approvalId`.
+- If `currentApproval` ever selects a record other than `b.approvalId`, the response either carries the wrong ID or `a!` throws and returns a 503.
+- Fix: return `validApproval.id`.
+
+## Release preconditions (verify, no code change needed if they hold)
+
+**3. The edited `001_initial.sql` only takes effect on a fresh database**
+
+- `migrate.ts` skips files by name. Every fix that lives in 001 (narrowed column grants, triggers, purge function, H1) will silently not apply to any database that already has a `001_initial.sql` row.
+- Confirm that production and any persistent staging database have no row in `civicbid_schema_migrations`. Otherwise, ship the changes as `002_*.sql`.
+- Recommended: store `sha256(file)` alongside `version` and fail on mismatch, so an edit after apply fails loudly.
+
+**4. Storage is not bounded by the per-workspace quota**
+
+The 2.7MB quota excludes `audit` and `capabilities`. Separately, anyone can create 100 workspaces per hour globally, which allows roughly 270MB/hour of quota-compliant data. Specific paths:
+
+- `extract` with no model configured inserts an audit row on every call with no throttle. Any reviewer key can loop it. Ordinary writes also add one audit row each, with no per-workspace rate limit.
+- On a capped tier (for example 0.5GB), one anonymous actor can fill the database in hours.
+
+Minimum fix, sized to your plan:
+
+- Add a per-workspace write bucket in `authorized(write=true)`, reusing the `request_buckets` pattern (about 300/hour). Run the extract bucket whether or not a model is configured.
+- Add a global active-workspace cap in `create`.
+
+If the database plan has large headroom, record this as an accepted risk instead.
+
+## Should-fix (soon after release)
+
+**5. Runtime isolation assertion: order and coverage** (`migrate.ts`, `probeRuntime`)
+
+- The check runs *after* `ALTER ROLE civicbid_app LOGIN PASSWORD`, in autocommit. If it fails, the role is already loginable.
+- It only checks membership in `current_user`. If `civicbid_app` were ever granted any other role (`pg_write_all_data`, another app role), `SET ROLE` would bypass the privilege model. The trigger guard would also pass, because it keys on `current_user`.
+- Fix:
+  - Wrap the check and the `ALTER` in one `BEGIN … COMMIT`, with the check first.
+  - Assert `NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member='civicbid_app'::regrole)`.
+  - Add the same assertion to `probeRuntime`.
+
+**6. Revoked keys are unbounded, which can brick owner access**
+
+- `KEY_LIMIT` counts only active keys, but the owner envelope lists every capability row.
+- Repeated create/revoke cycles (a few hundred when a workspace is near quota) push the owner envelope past 3MB.
+- Every owner read and envelope-returning write then returns 413 and rolls back, including `key-revoke`. Only `delete` still works.
+- Fix: cap total capability rows (for example 200), or list active keys plus the last N revoked.
+
+**7. Approval dedupe misattributes approvals**
+
+- When an unexpired approval with the same hash exists, the new `approve` command reuses the old record. The bid then points at an earlier approver and timestamp than the command that actually approved it.
+- The audit row records the new hash but no new approval record exists.
+- This matters for a product whose value is internal sign-off. Options:
+  - Reuse only when the approver matches.
+  - Otherwise insert a new record, letting `APPROVAL_LIMIT` apply.
+
+## Low
+
+- **`mapLA` verified flag:** when `utcDocumented` is true but `utcDate` fails, the lead has `deadlineTimezoneVerified:true` with `deadlineAtUtc:''`. Set verified only when an instant was actually parsed.
+- **Metadata fetch failure:** `Promise.all([rows,meta])` makes any metadata failure fail the whole provider (or fall back to stale data). The stated behavior is "otherwise timezone unverified". Use `allSettled` for metadata so LA degrades to unverified and SF is unaffected.
+- **`purge.ts` connect:** `client.connect()` runs outside the `try`, so a connection failure prints a raw pg error and stack. That contradicts "database details withheld". Move it inside the `try`.
+- **Pool release:** on failure paths, `release()` returns the client to the pool even if `ROLLBACK` itself failed. Pass the error to `release(err)` so a broken client is destroyed.
+
+## Owner-rotation flag
+
+The design is sound: SCRAM verifier only, `%I`/`%L` quoting, no plaintext, rotation runs only after every other step succeeds. Two operational checks for the single production run:
+
+- **Old owner DSN must fail.** Some managed providers (Neon in particular) store role passwords in their control plane and may reconcile or re-issue them. Afterwards, confirm that the old `MIGRATION_DATABASE_URL` is rejected.
+- **Purge must still work.** Confirm the scheduled purge still runs under the runtime role, since it depends on the owner-owned `SECURITY DEFINER` function, not the owner credential.
+
+Then delete the dead secret so nobody later mistakes it for a working credential.
+
+## Verified OK
+
+- SCRAM format and keys.
+- PG16 CREATEROLE `ADMIN` path for `ALTER ROLE civicbid_app`.
+- Self password change during rotation.
+- `FOR UPDATE` working with column-level `UPDATE` grants.
+- Statement triggers fire on zero-row and cascaded deletes, and the definer context lets the purge cascade through.
+- EvalPlanQual re-check in purge.
+- CAS/receipt-correction races serialized by the workspace lock.
+- UTC metadata gating.
+- Bounded, UTF-8-fatal, no-redirect fetch.
+- Health probe caching and request coalescing.
+- Body/key redaction.
+- Historic packet disclaimer.
+
+**Net:** fix 1 and 2 (two lines total) and confirm 3 and 4. Then release if remote CI passes.
+
+## Final fixes after focused review and parent integration review
+
+- Added deterministic ORDER BY to snapshot history; packet responds with validApproval.id.
+- Production database has not been migrated; editing001 remains safe. Migration now stores SHA256 checksum per file and refuses changed applied files. Runtime membership checks cover every pg_auth_members membership; checks and runtime login/password enable occur in one transaction with check first.
+- Evaluation resource limits:20 total stored workspaces (expired rows cleaned via narrow definer before count);2.7MB working data/source history and8MB frozen artifacts per workspace;50 bids/workspace;20 source snapshots/bid;10 immutable approvals/bid;30 active/200 total capability records;10 optional extraction calls/hour even in deterministic mode;300 ordinary writes/hour;10000 activity records. Revocation/deletion bypass write/activity caps. All buckets/limits are checked inside the mutation transaction, so rejected changes roll back counters and content.
+- Metadata fetch failures retain official notices with timezone unverified; invalid parsed LA deadline never receives a verified flag. Purge connect errors are redacted within try/finally.
+- Approval dedupe only reuses a still-valid same-actor/same-hash record. Parent integration review added client expectedManifestHash to strict approve command; domain recomputes under locked workspace and returns409 when profile/evidence changed after preview. API integration test verifies this despite unchanged bid revision. Initial creator remains authoritative.
+- Corrected fixed-clock history test to locate the explicit receiptHeadId rather than random UUID timestamp ties. Sequentialized repository queries on the same pg client. Current receipt/outcome state follows explicit chain heads in UI.
+- Resource regression cases cover write-cap rollback and security-action escape, frozen-storage quota rollback, and global workspace cap. Full remote CI and production verification remain parent release gates.
+
+Current production expansion limits: internal preparation/approval only; user-reported unverified receipt/outcome; no portal submission adapter; metadata/text evidence rather than binary vault; optional model unavailable without configured server credentials. No local source/dependency/build files created.
