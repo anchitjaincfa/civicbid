@@ -250,3 +250,16 @@ describe('final integration review guards',()=>{
     for(const v of ['-1','1e3','NaN','Infinity','.', '0'.repeat(81),'90071992547409.92'])expect(()=>parseScaledDecimal(v,2)).toThrow();
   });
 });
+
+describe('workspace edit handoff regression',()=>{
+  it('does not carry an earlier handoff into a new approval after workspace evidence changes',async()=>{
+    const f=await fixture();
+    const approved=await applyBidCommand(f.workspace,f.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx());
+    const handed=await applyBidCommand(f.workspace,approved.bid,f.snapshots,{type:'handoff'},ctx({approvals:[approved.approvalRecord!]}));
+    const changedWorkspace=applyWorkspaceCommand(f.workspace,{type:'document',document:{...f.workspace.documents[0],content:'Revised evidence content'}},ctx({actorId:'editor-2',role:'editor'}));
+    expect(await currentApproval(changedWorkspace,handed.bid,f.snapshots,[approved.approvalRecord!],now)).toBeNull();
+    const reapproved=await applyBidCommand(changedWorkspace,handed.bid,f.snapshots,await approvalCommand(changedWorkspace,handed.bid,f.snapshots),ctx({approvals:[approved.approvalRecord!]}));
+    expect(reapproved.bid.handoffAt).toBe('');expect(deriveStage(reapproved.bid,true)).toBe('approved');
+    expect(reapproved.approvalRecord?.manifestHash).not.toBe(approved.approvalRecord?.manifestHash);
+  });
+});

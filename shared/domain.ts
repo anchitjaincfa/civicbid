@@ -346,7 +346,7 @@ export async function applyBidCommand(workspace:WorkspaceData,input:Bid,snapshot
       const artifacts=buildArtifacts(workspace,bid,snapshots),digest=await digestArtifacts(artifacts);
       if(digest.hash!==command.expectedManifestHash)fail('The bid package changed since preview; reload and review it before approving','CONFLICT',409);
       const prior=approvals.find(a=>a.manifestHash===digest.hash&&a.actorId===ctx.actorId&&instantMs(a.expiresAt)>now);
-      if(prior){bid.approvalId=prior.id;break;}
+      if(prior){if(bid.approvalId!==prior.id)bid.handoffAt='';bid.approvalId=prior.id;break;}
       if(approvals.length>=10)fail('This bid reached its 10 immutable approval records; create a new bid for further revisions','LIMIT',409);
       const record:ApprovalRecord={id:newId(ctx),bidId:bid.id,manifestHash:digest.hash,manifest:digest.manifest,artifacts,
         canonicalVersion:'v1',algorithm:'SHA-256',actorId:ctx.actorId,approvedAt:ctx.now,
@@ -354,7 +354,7 @@ export async function applyBidCommand(workspace:WorkspaceData,input:Bid,snapshot
         workspaceRevision:ctx.workspaceRevision,bidRevision:ctx.bidRevision,
         snapshotIds:[...new Set([bid.sourceSnapshotId,...bid.requirements.map(r=>r.snapshotId)])].sort(),dueAtUtc:bid.dueAtUtc,deadlineVerified:bid.deadlineVerified};
       if(new TextEncoder().encode(JSON.stringify(record)).length>1000000)fail('Frozen approval exceeds 1MB','TOO_LARGE',413);
-      out.approvalRecord=record;bid.approvalId=record.id;break;
+      out.approvalRecord=record;if(bid.approvalId!==record.id)bid.handoffAt='';bid.approvalId=record.id;break;
     }
     case 'handoff':
       changesPacket=false;
