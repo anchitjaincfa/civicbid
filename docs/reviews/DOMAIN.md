@@ -194,3 +194,63 @@ Fix one of two ways:
 ## Final disposition of focused review
 
 Adopted canonical ctx.now before any immutable event persistence and canonical example/create timestamps. Approval requires explicit authoritative approval history; all server/test callers supply it. deriveStage now accepts approvalCurrent=false and only says approved when the consumer supplies a positive currentApproval result. Kept the exact three-value applicability enum; pinned it in a schema test, so the speculative conditional-applicability drift does not apply. DateSchema already rejected impossible dates safely, verified in tests; additional wage-date rejection test added. Owner settings and independent-review history remain fail-closed; creator actor is assigned by the server before first persistence. API review additionally identified PostgreSQL NUL input handling; shared text and source normalization now reject NUL before persistence. No blanket registration rules or invented legal-compliance claims were introduced.
+
+
+## Final-integration focused review 3 — actual response
+
+# CivicBid final-integration domain review
+
+**Verdict: one material bug remains. Hold until it's fixed.** The other three fixes check out.
+
+## Fixes confirmed
+
+- **Preview-hash binding.** `approve` rebuilds the artifacts from the server's `workspace`, `bid` and `snapshots`, digests them, and compares against `expectedManifestHash`. A mismatch returns 409 `CONFLICT`. Profile and evidence are in `packet.json`, so the first test covers the reported gap. Readiness runs before the hash check, so a stale preview of a bid that is no longer ready gets 403 `NOT_READY` instead of 409. That is acceptable.
+- **Same-hash reuse.** `prior` is now matched on hash, actor and unexpired status. A second reviewer gets a fresh record with their own `actorId`, and that path correctly counts toward the 10-record limit. The separation-of-duties check runs before reuse, so reuse cannot bypass it.
+- **Decimal parser.** The regex is ASCII-only (no `u` flag), rejects sign, exponent, `.` alone and >80 characters, and rounds half-up via the next digit. I checked `0.0005`@3 → 1, `+1.`, `.5`, scale 0, and that the `MAX_SAFE_INTEGER` boundary is exact.
+- **Bid-side handoff.** Packet-changing bid commands clear `handoffAt` together with `approvalId`.
+
+## Remaining bug: `handoffAt` survives into a later approval of a different packet
+
+Workspace commands (`profile`, `document`, `deleteDocument`) change the packet hash but never touch the bid, so `bid.handoffAt` stays set. `approve` also never clears it. Sequence:
+
+1. Reviewer approves packet A (hash H1), then records the handoff.
+2. An editor changes evidence content. A is no longer current, and `deriveStage(bid, false)` correctly shows `preparing`.
+3. A reviewer previews and approves packet B (hash H2). `bid.approvalId` = B, and `handoffAt` still holds the time from step 1.
+4. `deriveStage(bid, true)` returns `handed_off` for B, a packet that was never handed off.
+
+This is the same stale-handoff problem the root reviewer raised, reached through the workspace instead of a bid edit. The new test only covers the bid-side `narrative` path.
+
+**Minimal fix:** in `approve`, after choosing the resulting id (prior or new), clear the handoff whenever the id changes:
+
+```ts
+const resultId = prior ? prior.id : record.id;
+if (resultId !== bid.approvalId) bid.handoffAt = '';
+bid.approvalId = resultId;
+```
+
+This also clears the handoff in two benign cases: a second reviewer approving the same hash, and re-approval after expiry. Both are conservative, and the user can simply re-track the handoff. If you would rather keep the handoff when the hash is unchanged, store a `handoffApprovalId` and require it to equal `approvalId` in `deriveStage`. That adds a field, so it is a larger change.
+
+**Test to add:** approve → handoff → `applyWorkspaceCommand` document edit → approve with the new preview hash → expect `handoffAt === ''` and `deriveStage(bid, true) === 'approved'`.
+
+## Not issues (within stated scope)
+
+- `recordReceipt` accepts any approval from this bid, including expired ones. This is deliberate: it is recorded in `approvalExpiredAtReceipt` and `reportedLate*`.
+- The parser can return values up to `MAX_SAFE_INTEGER` that are larger than the schema bounds (e.g. `unitCents` ≤ 1e10). You said downstream schemas enforce those bounds, and they do.
+- The reuse path doesn't refresh `expiresAt`. That matches the same-actor, unexpired dedupe you specified.
+- `fixture`, `ctx` and `approvalCommand` aren't shown. I assumed `ctx()` supplies `approvals: []` and revisions. Otherwise the first test would fail with 503 or 400 rather than test anything.
+
+## Mechanical followup review 4 — actual response, formatting simplified
+
+**Yes, the patch resolves the stale-handoff defect on both paths.**
+
+- **New-approval path:** record.id comes from newId(ctx), so it always differs from the existing bid.approvalId. handoffAt is therefore always cleared. This is the approveA → handoffA → evidence edit → approveB case, and the regression test covers it.
+- **Dedupe path:** handoffAt is cleared only when prior.id differs from bid.approvalId. A → B → revert to A’s hash selects prior=A while bid.approvalId=B and clears the handoff. Same id retains handoff because the manifest hash is byte-identical.
+
+**Gap:** no test for the dedupe-with-different-id branch. Add approve A, handoff, edit, approve B, revert, approve; assert handoffAt is empty and approvalId equals A.id.
+
+**No new defects introduced.** The guard runs before the approvalId assignment on both paths, so ordering is correct.
+
+
+## Final-integration disposition
+
+Adopted expectedManifestHash in the strict approve command, recomputed and compared inside the authoritative server transaction; changed company/evidence state returns 409 instead of approving an unseen packet. Same-hash reuse requires the same actor as well as an active TTL. Every packet edit clears current handoff, and selecting any different approval ID clears it too. Added both workspace-edit/new-approval and revert-to-earlier-deduped-approval handoff regressions. deriveStage requires a positive currentApproval check for approved/handoff states. Added parseScaledDecimal with BigInt half-up scaling, 80-character input bound, no negative/exponent, safe integer cap; UI uses this for dollars/quantities/percentages. Regression vectors include 1.005→101 cents, 2.675→268 cents, 0.0005→1 thousandth, and exact MAX_SAFE_INTEGER boundary. Existing domain tests compute actual preview hashes before every approval. API/UI consumers coordinate the new required hash and preserve precise receipt timestamps.

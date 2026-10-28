@@ -145,7 +145,7 @@ export const BidCommandSchema=z.discriminatedUnion('type',[
   z.object({type:z.literal('ackAddendum'),id:IdSchema}).strict(),
   z.object({type:z.literal('checkSource')}).strict(),
   z.object({type:z.literal('decision'),decision:z.enum(['undecided','bid','no_bid']),reason:text(2000)}).strict(),
-  z.object({type:z.literal('approve')}).strict(),
+  z.object({type:z.literal('approve'),expectedManifestHash:text(64).regex(/^[a-f0-9]{64}$/)}).strict(),
   z.object({type:z.literal('handoff')}).strict(),
   z.object({type:z.literal('recordReceipt'),approvalId:IdSchema,receivedAt:InstantSchema,method:text(100).min(1),confirmation:text(300).min(1),receiptUrl:HttpsUrlSchema,notes:text(2000),supersedesId:text(100).default(''),correctionReason:text(1000).default('')}).strict(),
   z.object({type:z.literal('recordOutcome'),submissionEventId:IdSchema,status:z.enum(['won','lost','withdrawn']),awardCents:CentsSchema,tabulation:z.array(z.object({bidder:text(160).min(1),amountCents:CentsSchema,ours:z.boolean()}).strict()).max(30),notes:text(2000),supersedesId:text(100).default(''),correctionReason:text(1000).default('')}).strict()

@@ -44,3 +44,10 @@ Instants canonicalize through Temporal; instantMs() is the shared numeric compar
 
 
 Final helpers: resolveReportedTime(local,zone) accepts seconds/fractions for receipt timestamps, instantToLocalPrecise(instant,zone) supplies datetime-local millisecond precision. `deriveStage(bid,approvalCurrent=false)` requires an explicit true from currentApproval for approved status, so a bare persisted approvalId cannot label stale content as approved. Approve requires ctx.approvals explicitly, plus authoritative revisions. Shared text rejects NUL as unsupported PostgreSQL text. Instants canonicalize before persistence. The optional independent-review actor set includes the creator/importer and relevant workspace/bid content edits since last approval; API derives it from authoritative audit, never clients.
+
+
+## Final integration review contract
+
+approve is now **{type:'approve', expectedManifestHash:string}**, a strict 64-character lowercase hex SHA-256 hash. Clients preview buildArtifacts→digestArtifacts and submit that exact preview hash. The server recomputes it under authoritative workspace→bid locks, rejects a mismatch with 409, and only then records/reuses approval. Active identical approvals dedupe only for the same actor. Choosing a different approval ID always clears current handoff status; historic audit remains intact. deriveStage only reports approved/handed_off when approvalCurrent=true.
+
+parseScaledDecimal(value:string,scaleDigits:number):number is the exact human input parser for money (scale2), quantity (scale3), and percentage-to-basis-points (scale2). It trims surrounding spaces, permits a leading plus and decimal forms .5/1., rounds half-up using BigInt, rejects negative/exponent/empty/malformed/over80-character input and unsafe results. scaleDigits must be an integer0..9. Downstream schemas still apply business limits; no parseFloat or binary floating multiplication is needed in money forms.
