@@ -8,10 +8,12 @@ if(!password||!/^[\x21-\x7e]{16,200}$/.test(password))throw new Error('RUNTIME_D
 if(!dsn)throw new Error('MIGRATION_DATABASE_URL is required');
 const connection=migrationConnection(dsn);
 const client=new pg.Client(connection.config);
+let migrationLockHeld=false;
 try{
  await client.connect();
  assertProviderTransport(connection.provider,(client as unknown as {connection?:{stream?:unknown}}).connection?.stream,connection.expectedHostname);
  await client.query("SELECT pg_advisory_lock(hashtext('civicbid-migrations'))");
+ migrationLockHeld=true;
  const ledger=await client.query("SELECT to_regclass('public.civicbid_schema_migrations') IS NOT NULL AS present");
  const existing=ledger.rows[0].present?await client.query('SELECT count(*)::int AS n FROM civicbid_schema_migrations'):{rows:[{n:0}]};
  console.log(JSON.stringify({existingMigrationLedgerRows:existing.rows[0].n}));
@@ -44,6 +46,6 @@ try{
 }catch(e){
  const code=(e as {code?:unknown}).code;console.error(JSON.stringify({migrationFailed:true,sqlState:typeof code==='string'&&/^[A-Z0-9]{5}$/.test(code)?code:'withheld'}));process.exitCode=1;
 }finally{
- await client.query("SELECT pg_advisory_unlock(hashtext('civicbid-migrations'))").catch(()=>{});
+ if(migrationLockHeld)await client.query("SELECT pg_advisory_unlock(hashtext('civicbid-migrations'))").catch(()=>{});
  await client.end().catch(()=>{});
 }
