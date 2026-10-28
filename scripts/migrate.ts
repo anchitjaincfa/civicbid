@@ -10,7 +10,7 @@ const connection=migrationConnection(dsn);
 const client=new pg.Client(connection.config);
 try{
  await client.connect();
- assertProviderTransport(connection.provider,(client as unknown as {connection?:{stream?:unknown}}).connection?.stream);
+ assertProviderTransport(connection.provider,(client as unknown as {connection?:{stream?:unknown}}).connection?.stream,connection.expectedHostname);
  await client.query("SELECT pg_advisory_lock(hashtext('civicbid-migrations'))");
  const ledger=await client.query("SELECT to_regclass('public.civicbid_schema_migrations') IS NOT NULL AS present");
  const existing=ledger.rows[0].present?await client.query('SELECT count(*)::int AS n FROM civicbid_schema_migrations'):{rows:[{n:0}]};
