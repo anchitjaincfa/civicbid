@@ -71,6 +71,7 @@ const capValue=(v:bigint):number=>{if(v<0n||v>1000000000000n)fail('Estimate exce
 /** Parse a nonnegative decimal into exact scaled integer units; round half-up. */
 export function parseScaledDecimal(value:string,scaleDigits:number):number{
   if(typeof value!=='string'||!Number.isInteger(scaleDigits)||scaleDigits<0||scaleDigits>9)fail('Invalid decimal scale');
+  if(value.length>80)fail('Decimal input is limited to 80 characters');
   const raw=value.trim();
   if(raw.length>80||!/^\+?(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw))fail('Enter a nonnegative decimal without exponent notation');
   const [whole,fraction='']=raw.replace(/^\+/,'').split('.');

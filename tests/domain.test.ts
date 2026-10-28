@@ -261,5 +261,10 @@ describe('workspace edit handoff regression',()=>{
     const reapproved=await applyBidCommand(changedWorkspace,handed.bid,f.snapshots,await approvalCommand(changedWorkspace,handed.bid,f.snapshots),ctx({approvals:[approved.approvalRecord!]}));
     expect(reapproved.bid.handoffAt).toBe('');expect(deriveStage(reapproved.bid,true)).toBe('approved');
     expect(reapproved.approvalRecord?.manifestHash).not.toBe(approved.approvalRecord?.manifestHash);
+    const handedB=await applyBidCommand(changedWorkspace,reapproved.bid,f.snapshots,{type:'handoff'},ctx({approvals:[approved.approvalRecord!,reapproved.approvalRecord!]}));
+    const restoredWorkspace=applyWorkspaceCommand(changedWorkspace,{type:'document',document:f.workspace.documents[0]},ctx({actorId:'editor-2',role:'editor'}));
+    const reused=await applyBidCommand(restoredWorkspace,handedB.bid,f.snapshots,await approvalCommand(restoredWorkspace,handedB.bid,f.snapshots),ctx({approvals:[approved.approvalRecord!,reapproved.approvalRecord!]}));
+    expect(reused.approvalRecord).toBeUndefined();expect(reused.bid.approvalId).toBe(approved.approvalRecord!.id);expect(reused.bid.handoffAt).toBe('');
+
   });
 });
