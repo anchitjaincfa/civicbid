@@ -117,7 +117,7 @@ describe.skipIf(!configured&&!process.env.CI)('PostgreSQL-backed API and authori
   const receiptRevision=ws.bids[0].revision;
   const corrections=await Promise.all([request('bid','POST',{bidId,expectedRevision:receiptRevision,command:correction},ws.key),request('bid','POST',{bidId,expectedRevision:receiptRevision,command:correction},ws.key)]);
   expect(corrections.map(x=>x.status).sort()).toEqual([200,409]);ws={...corrections.find(x=>x.status===200)!.data,key:ws.key};
-  expect(ws.submissionEvents).toHaveLength(2);expect(ws.submissionEvents[1].fieldDiff.confirmation).toEqual({from:'TEST-RECEIPT',to:'TEST-CORRECTED'});
+  expect(ws.submissionEvents).toHaveLength(2);expect(ws.submissionEvents.find(e=>e.id===ws.bids[0].data.receiptHeadId)!.fieldDiff.confirmation).toEqual({from:'TEST-RECEIPT',to:'TEST-CORRECTED'});
   const head=ws.bids[0].data.receiptHeadId;
   ws=await command(ws,bidId,{type:'recordOutcome',submissionEventId:head,status:'won',awardCents:120000,tabulation:[{bidder:'Fixture plumbing',amountCents:120000,ours:true}],notes:'Test fixture',supersedesId:'',correctionReason:''});
   expect(ws.outcomeEvents).toHaveLength(1);expect(ws.bids[0].data.outcomeStatus).toBe('won');
