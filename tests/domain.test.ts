@@ -1,6 +1,6 @@
 import { describe,it,expect } from 'vitest';
 import {DateSchema,HttpsUrlSchema,InstantSchema,WorkspaceDataSchema,wellFormed,type BidInput,type CommandContext} from '../shared/model.js';
-import {emptyWorkspace,emptyEstimate,currentApproval,instantMs,createBid,resolveDeadline,normalizeSource,sha256,canonicalJson,calculateEstimate,proposeRequirements,validateCitation,applyWorkspaceCommand,applyBidCommand,evaluateReadiness,buildArtifacts,digestArtifacts,deriveStage,exampleWorkspace,matchLead,instantToLocal} from '../shared/domain.js';
+import {emptyWorkspace,emptyEstimate,currentApproval,instantMs,createBid,resolveDeadline,normalizeSource,sha256,canonicalJson,calculateEstimate,proposeRequirements,validateCitation,applyWorkspaceCommand,applyBidCommand,evaluateReadiness,buildArtifacts,digestArtifacts,deriveStage,resolveReportedTime,instantToLocalPrecise,exampleWorkspace,matchLead,instantToLocal} from '../shared/domain.js';
 const now='2026-10-28T17:00:00.000Z';
 const input=():BidInput=>({title:'Restroom pipe repairs',agency:'Test municipality',county:'Los Angeles',procurementType:'IFB',noticeStatus:'open',sourceId:'test:1',requiredClass:'C-36',dueLocal:'2026-11-04T14:00',dueTimezone:'America/Los_Angeles',deadlineOriginalText:'November 4 at 2pm',deadlineVerified:true,estimatedValueCents:1000000,workType:'construction',sourceText:'A valid C-36 plumbing license is required.\n',sourceUrl:'https://example.org/solicitation',sourceKind:'text',synthetic:false});
 const ctx=(extra:Partial<CommandContext>={}):CommandContext=>({now,actorId:'reviewer-1',role:'owner',workspaceRevision:2,bidRevision:3,...extra});
@@ -188,5 +188,14 @@ describe('Claude review regression cases',()=>{
     const demo=exampleWorkspace('2026-10-25T08:30:00Z');
     expect(demo.bids.every(b=>b.dueLocal.endsWith('T14:00'))).toBe(true);
     for(const source of demo.snapshots)expect(await sha256(source.text)).toBe(source.sha256);
+  });
+});
+
+describe('receipt timestamp precision',()=>{
+  it('preserves milliseconds without rounding before an immediate approval',()=>{
+    const sent='2026-10-28T17:22:34.567Z';
+    expect(instantToLocalPrecise(sent)).toBe('2026-10-28T10:22:34.567');
+    expect(resolveReportedTime(instantToLocalPrecise(sent))).toBe(sent);
+    expect(()=>resolveReportedTime('2026-11-01T01:30:00.500')).toThrow(/ambiguous/);
   });
 });

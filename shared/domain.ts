@@ -50,6 +50,15 @@ export function resolveDeadline(local:string,zone='America/Los_Angeles'):string{
   try{return Temporal.PlainDateTime.from(local).toZonedDateTime(zone,{disambiguation:'reject'}).toInstant().toString();}
   catch{return fail('Deadline is invalid, ambiguous, or nonexistent in '+zone);}
 }
+export function resolveReportedTime(local:string,zone='America/Los_Angeles'):string{
+  if(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/.test(local))fail('Receipt time needs an exact local date and time');
+  try{return Temporal.PlainDateTime.from(local).toZonedDateTime(zone,{disambiguation:'reject'}).toInstant().toString();}
+  catch{return fail('Receipt time is invalid, ambiguous, or nonexistent in '+zone);}
+}
+export function instantToLocalPrecise(value:string,zone='America/Los_Angeles'):string{
+  try{return Temporal.Instant.from(value).toZonedDateTimeISO(zone).toPlainDateTime().toString({smallestUnit:'millisecond'});}
+  catch{return '';}
+}
 export function instantToLocal(value:string,zone='America/Los_Angeles'):string {
   try{return Temporal.Instant.from(value).toZonedDateTimeISO(zone).toPlainDateTime().toString({smallestUnit:'minute'});}
   catch{return '';}
