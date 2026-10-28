@@ -2,7 +2,7 @@ CREATE TABLE IF NOT EXISTS civicbid_schema_migrations (version text PRIMARY KEY,
 DO $$ BEGIN
  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'civicbid_app') THEN CREATE ROLE civicbid_app NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS; END IF;
 END $$;
-ALTER ROLE civicbid_app NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+ALTER ROLE civicbid_app NOINHERIT NOCREATEDB NOCREATEROLE;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO civicbid_app;
 
@@ -32,7 +32,7 @@ CREATE INDEX IF NOT EXISTS capabilities_workspace ON capabilities(workspace_id);
 CREATE TABLE IF NOT EXISTS approval_records (
  id uuid PRIMARY KEY, workspace_id uuid NOT NULL, bid_id uuid NOT NULL, manifest_hash text NOT NULL, data jsonb NOT NULL, created_at timestamptz NOT NULL,
  FOREIGN KEY (workspace_id,bid_id) REFERENCES bids(workspace_id,id) ON DELETE CASCADE,
- UNIQUE (workspace_id,bid_id,manifest_hash), UNIQUE (workspace_id,bid_id,id),
+ UNIQUE (workspace_id,bid_id,id),
  CHECK (octet_length(data::text) <= 2000000)
 );
 CREATE TABLE IF NOT EXISTS submission_events (
@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS purge_tombstones (workspace_hash text PRIMARY KEY, pu
 
 CREATE OR REPLACE FUNCTION civicbid_immutable_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
- IF session_user = 'civicbid_app' THEN RAISE EXCEPTION 'immutable record' USING ERRCODE='42501'; END IF;
+ IF session_user = 'civicbid_app' AND current_user = 'civicbid_app' THEN RAISE EXCEPTION 'immutable record' USING ERRCODE='42501'; END IF;
  RETURN NULL;
 END $$;
 DO $$ DECLARE t text; BEGIN
@@ -85,3 +85,22 @@ DO $$ BEGIN
  IF pg_has_role('civicbid_app',current_user,'MEMBER') THEN RAISE EXCEPTION 'runtime must not be a member of migration owner'; END IF;
  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='civicbid_app' AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls OR rolinherit)) THEN RAISE EXCEPTION 'runtime role attributes unsafe'; END IF;
 END $$;
+
+-- The sole runtime maintenance exception: fixed no-argument owner function.
+-- Guard is SECURITY INVOKER, so only this controlled owner context can cascade immutable rows.
+CREATE OR REPLACE FUNCTION public.purge_expired_workspaces() RETURNS integer
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE w record; removed integer:=0;
+BEGIN
+ FOR w IN SELECT id FROM public.workspaces WHERE expires_at<=pg_catalog.now() FOR UPDATE LOOP
+  INSERT INTO public.purge_tombstones(workspace_hash,purged_at)
+   VALUES(pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(w.id::text,'UTF8')),'hex'),pg_catalog.now())
+   ON CONFLICT DO NOTHING;
+  DELETE FROM public.workspaces WHERE id=w.id AND expires_at<=pg_catalog.now();
+  removed:=removed+1;
+ END LOOP;
+ DELETE FROM public.request_buckets WHERE window_start<pg_catalog.now()-interval '48 hours';
+ RETURN removed;
+END $$;
+REVOKE ALL ON FUNCTION public.purge_expired_workspaces() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.purge_expired_workspaces() TO civicbid_app;
