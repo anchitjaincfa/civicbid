@@ -36,3 +36,8 @@ Profiles, documents, task, addendum, estimate and all other object fields are re
 ## Immutable history
 
 ApprovalRecord contains frozen artifact bytes, SHA256 manifest and historical deadline. It is deduped by manifestHash. Receipt references past approval; a late receipt is accepted and flagged; future time or receivedAt before approval rejected. Corrections must supersede current head with reason; outcomes similarly append. Domain returns new event; server makes tables immutable and scoped. No history supplied by client patches. Revoked approver key does not retroactively erase approval.
+
+
+## Implementation review amendments
+
+Instants canonicalize through Temporal; instantMs() is the shared numeric comparison helper. currentApproval(workspace,bid,snapshots,approvals,now) returns an active matching approval or null after current readiness, hash and TTL checks. Tracked package handoff requires this check; the ordinary official-portal link is independent. Settings owner-only. Optional independent review requires ctx.editorIdsSinceApproval from authoritative server audit, in addition to last editor guards. createBid signature is unchanged; server must set the initial lastEditorId to its authenticated actor. SubmissionEvent.approvalExpiredAtReceipt flags retrospective use after approval TTL without suppressing the historical report. New outcomes must reference current receipt head; existing outcomes remain preserved if that receipt is later corrected, and UI must flag the superseded reference. Changed deadlines reset deadlineVerified and require a second explicit confirmation. Source/addendum or estimate-item changes reset item attestation.

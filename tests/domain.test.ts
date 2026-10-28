@@ -1,6 +1,6 @@
 import { describe,it,expect } from 'vitest';
 import {DateSchema,HttpsUrlSchema,InstantSchema,WorkspaceDataSchema,wellFormed,type BidInput,type CommandContext} from '../shared/model.js';
-import {emptyWorkspace,emptyEstimate,createBid,resolveDeadline,normalizeSource,sha256,canonicalJson,calculateEstimate,proposeRequirements,validateCitation,applyWorkspaceCommand,applyBidCommand,evaluateReadiness,buildArtifacts,digestArtifacts,deriveStage,exampleWorkspace,matchLead,instantToLocal} from '../shared/domain.js';
+import {emptyWorkspace,emptyEstimate,currentApproval,instantMs,createBid,resolveDeadline,normalizeSource,sha256,canonicalJson,calculateEstimate,proposeRequirements,validateCitation,applyWorkspaceCommand,applyBidCommand,evaluateReadiness,buildArtifacts,digestArtifacts,deriveStage,resolveReportedTime,instantToLocalPrecise,exampleWorkspace,matchLead,instantToLocal} from '../shared/domain.js';
 const now='2026-10-28T17:00:00.000Z';
 const input=():BidInput=>({title:'Restroom pipe repairs',agency:'Test municipality',county:'Los Angeles',procurementType:'IFB',noticeStatus:'open',sourceId:'test:1',requiredClass:'C-36',dueLocal:'2026-11-04T14:00',dueTimezone:'America/Los_Angeles',deadlineOriginalText:'November 4 at 2pm',deadlineVerified:true,estimatedValueCents:1000000,workType:'construction',sourceText:'A valid C-36 plumbing license is required.\n',sourceUrl:'https://example.org/solicitation',sourceKind:'text',synthetic:false});
 const ctx=(extra:Partial<CommandContext>={}):CommandContext=>({now,actorId:'reviewer-1',role:'owner',workspaceRevision:2,bidRevision:3,...extra});
@@ -93,7 +93,7 @@ describe('readiness and role authority',()=>{
     const f=await fixture();expect(()=>applyWorkspaceCommand(f.workspace,{type:'rename',name:'bad'},ctx({role:'viewer'}))).toThrow(/Viewer/);
     await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx({role:'editor'}))).rejects.toThrow(/reviewer/);
     f.workspace.synthetic=true;await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx())).rejects.toThrow(/Sample/);
-    f.workspace.synthetic=false;f.workspace.settings.separationOfDuties=true;f.bid.lastEditorId='reviewer-1';await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx())).rejects.toThrow(/different reviewer/);
+    f.workspace.synthetic=false;f.workspace.settings.separationOfDuties=true;f.bid.lastEditorId='reviewer-1';await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx({editorIdsSinceApproval:['reviewer-1']}))).rejects.toThrow(/different reviewer/);
   });
   it('invalidates current approval and review when source or addenda change',async()=>{
     const f=await fixture();f.bid.approvalId='old';
@@ -120,7 +120,7 @@ describe('frozen approval and append-only receipt/outcome history',()=>{
   it('accepts honest late reports with flags but refuses future and preapproval timestamps',async()=>{
     const f=await fixture();const first=await applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx());const approval=first.approvalRecord!;
     const command={type:'recordReceipt' as const,approvalId:approval.id,receivedAt:'2026-11-04T23:00:00Z',method:'Portal',confirmation:'LATE',receiptUrl:'',notes:'',supersedesId:'',correctionReason:''};
-    const late=await applyBidCommand(f.workspace,first.bid,f.snapshots,command,ctx({now:'2026-11-05T17:00:00Z',approvals:[approval]}));expect(late.submissionEvent?.reportedLate).toBe(true);
+    const late=await applyBidCommand(f.workspace,first.bid,f.snapshots,command,ctx({now:'2026-11-05T17:00:00Z',approvals:[approval]}));expect(late.submissionEvent?.reportedLate).toBe(true);expect(late.submissionEvent?.approvalExpiredAtReceipt).toBe(true);
     await expect(applyBidCommand(f.workspace,first.bid,f.snapshots,{...command,receivedAt:'2027-01-01T00:00:00Z'},ctx({approvals:[approval]}))).rejects.toThrow(/between approval and now/);
     await expect(applyBidCommand(f.workspace,first.bid,f.snapshots,{...command,receivedAt:'2026-10-27T00:00:00Z'},ctx({approvals:[approval]}))).rejects.toThrow(/between approval and now/);
   });
@@ -137,7 +137,7 @@ describe('frozen approval and append-only receipt/outcome history',()=>{
 });
 describe('sample and discovery boundaries',()=>{
   it('keeps example data sticky synthetic across edits and exports',async()=>{
-    const demo=exampleWorkspace(now);expect(demo.bids.length).toBe(3);expect(demo.workspace.synthetic).toBe(true);expect(demo.bids.every(b=>b.synthetic)).toBe(true);
+    const demo=exampleWorkspace(now);expect(demo.bids.length).toBe(3);expect(demo.workspace.synthetic).toBe(true);expect(demo.bids.every(b=>b.synthetic)).toBe(true);for(const s of demo.snapshots)expect(await sha256(s.text)).toBe(s.sha256);
     expect(buildArtifacts(demo.workspace,demo.bids[0],demo.snapshots)[0].content).toContain('SAMPLE / DRAFT');
     expect((await applyBidCommand(demo.workspace,demo.bids[0],demo.snapshots,{type:'narrative',text:'Edited'},ctx())).bid.synthetic).toBe(true);
   });
@@ -145,5 +145,57 @@ describe('sample and discovery boundaries',()=>{
     const profile=emptyWorkspace().profile;profile.counties=['Los Angeles'];
     const fit=matchLead(profile,{id:'la:1',provider:'la',title:'Pump discharge valves',agency:'City',county:'Los Angeles',status:'Open',category:'Commodity',procurementType:'IFB',sourceUrl:'https://example.org',deadlineOriginalText:'',deadlineAtUtc:'',deadlineTimezoneVerified:true,publishedAt:'',sourceUpdatedAt:'',raw:{}});
     expect(fit.score).toBeGreaterThan(50);expect(fit.warnings.join(' ')).toContain('goods purchase');expect(fit.warnings.join(' ')).toContain('does not establish eligibility');
+  });
+});
+
+describe('Claude review regression cases',()=>{
+  it('canonicalizes supported instant spellings before any comparison',()=>{
+    expect(InstantSchema.parse('2026-11-01T10:00:00,5Z')).toBe('2026-11-01T10:00:00.5Z');
+    expect(InstantSchema.parse('2026-11-01T15:30:00+05:30')).toBe('2026-11-01T10:00:00Z');
+    expect(instantMs('2026-11-01T10:00:00,5Z')).toBe(instantMs('2026-11-01T10:00:00.5Z'));
+  });
+  it('requires owner for settings and full authoritative editor history for independent review',async()=>{
+    const f=await fixture();
+    expect(()=>applyWorkspaceCommand(f.workspace,{type:'settings',settings:{...f.workspace.settings,separationOfDuties:false}},ctx({role:'editor'}))).toThrow(/owner/);
+    f.workspace.settings.separationOfDuties=true;
+    await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx())).rejects.toThrow(/history is unavailable/);
+    await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx({editorIdsSinceApproval:['reviewer-1','another']}))).rejects.toThrow(/different reviewer/);
+  });
+  it('invalidates stale hashes before a tracked handoff while official links stay separate',async()=>{
+    const f=await fixture();const result=await applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx());const approvals=[result.approvalRecord!];
+    expect(await currentApproval(f.workspace,result.bid,f.snapshots,approvals,now)).not.toBeNull();
+    f.workspace.documents[0].content='Changed evidence bytes';
+    expect(await currentApproval(f.workspace,result.bid,f.snapshots,approvals,now)).toBeNull();
+    await expect(applyBidCommand(f.workspace,result.bid,f.snapshots,{type:'handoff'},ctx({approvals}))).rejects.toThrow(/Approve the current ready packet/);
+  });
+  it('forces a fresh deadline verification and bid-item attestation after relevant changes',async()=>{
+    const f=await fixture();const details={...input(),dueLocal:'2026-11-05T14:00'};
+    const {sourceText:_a,sourceUrl:_b,sourceKind:_c,synthetic:_d,...metadata}=details;
+    const changed=await applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'details',details:metadata},ctx());
+    expect(changed.bid.deadlineVerified).toBe(false);
+    const confirm=await applyBidCommand(f.workspace,changed.bid,f.snapshots,{type:'details',details:metadata},ctx());
+    expect(confirm.bid.deadlineVerified).toBe(true);
+    const estimate=structuredClone(f.bid.estimate);estimate.lines[0].description='Changed scope';
+    expect((await applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'estimate',estimate},ctx())).bid.itemsReviewed).toBe(false);
+  });
+  it('rejects evidence-kind mismatch, stale outcome heads and misleading duplicate own bids',async()=>{
+    const f=await fixture();f.workspace.documents[0].kind='insurance';
+    expect(evaluateReadiness(f.workspace,f.bid,f.snapshots,now).blockers.join(' ')).toContain('kind does not match');
+    const bad={type:'recordOutcome' as const,submissionEventId:'old-receipt',status:'won' as const,awardCents:100,tabulation:[],notes:'',supersedesId:'',correctionReason:''};
+    await expect(applyBidCommand(f.workspace,{...f.bid,receiptHeadId:'new-receipt'},f.snapshots,bad,ctx({submissions:[{id:'old-receipt',bidId:f.bid.id} as never]}))).rejects.toThrow(/current receipt head/);
+  });
+  it('can seed sample data across the DST-overlap hour and hash every sample snapshot',async()=>{
+    const demo=exampleWorkspace('2026-10-25T08:30:00Z');
+    expect(demo.bids.every(b=>b.dueLocal.endsWith('T14:00'))).toBe(true);
+    for(const source of demo.snapshots)expect(await sha256(source.text)).toBe(source.sha256);
+  });
+});
+
+describe('receipt timestamp precision',()=>{
+  it('preserves milliseconds without rounding before an immediate approval',()=>{
+    const sent='2026-10-28T17:22:34.567Z';
+    expect(instantToLocalPrecise(sent)).toBe('2026-10-28T10:22:34.567');
+    expect(resolveReportedTime(instantToLocalPrecise(sent))).toBe(sent);
+    expect(()=>resolveReportedTime('2026-11-01T01:30:00.500')).toThrow(/ambiguous/);
   });
 });

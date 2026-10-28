@@ -13,7 +13,7 @@ export const IdSchema = text(100).min(1);
 export const RoleSchema = z.enum(['owner','editor','reviewer','viewer']);
 export type Role = z.infer<typeof RoleSchema>;
 export const HttpsUrlSchema = text(2000).refine(v => {if (!v) return true; try{const u=new URL(v);return u.protocol==='https:'&&!u.username&&!u.password;}catch{return false;}}, 'Use an HTTPS URL');
-export const InstantSchema = text(40).refine(v => {try {Temporal.Instant.from(v);return /(?:Z|[+-]\d{2}:\d{2})$/.test(v);}catch{return false;}}, 'Use an ISO instant with timezone');
+export const InstantSchema = text(40).refine(v => {try {Temporal.Instant.from(v);return /(?:Z|[+-]\d{2}:\d{2})$/.test(v);}catch{return false;}}, 'Use an ISO instant with timezone').transform(v=>Temporal.Instant.from(v).toString());
 export const OptionalInstantSchema = z.union([z.literal(''),InstantSchema]);
 export const DateSchema = text(10).refine(v => (()=>{if(!v)return true;try{return /^\d{4}-\d{2}-\d{2}$/.test(v)&&new Date(v+'T00:00:00Z').toISOString().slice(0,10)===v;}catch{return false;}})(), 'Use YYYY-MM-DD');
 export const CentsSchema = z.number().int().min(0).max(1e12);
@@ -44,7 +44,7 @@ export const WorkspaceDataSchema=z.object({
 }).strict().refine(v=>new TextEncoder().encode(JSON.stringify(v)).length<=300000,'Workspace exceeds 300KB; reduce evidence text or records');
 export type WorkspaceData=z.infer<typeof WorkspaceDataSchema>;
 export const SnapshotSchema=z.object({
-  id:IdSchema,bidId:IdSchema,text:text(100000),url:HttpsUrlSchema,observedAt:InstantSchema,
+  id:IdSchema.regex(/^[A-Za-z0-9_-]+$/),bidId:IdSchema,text:text(100000),url:HttpsUrlSchema,observedAt:InstantSchema,
   sha256:text(64).regex(/^[a-f0-9]{64}$/),kind:z.enum(['text','feed'])
 }).strict();
 export type Snapshot=z.infer<typeof SnapshotSchema>;
@@ -110,7 +110,7 @@ export type ApprovalRecord={
 export type SubmissionEvent={
   id:string;bidId:string;approvalId:string;supersedesId:string;correctionReason:string;
   receivedAt:string;loggedAt:string;method:string;confirmation:string;receiptUrl:string;notes:string;
-  reportedLate:boolean;reportedLateAgainstCurrent:boolean;deadlineUnverified:boolean;actorId:string;
+  reportedLate:boolean;reportedLateAgainstCurrent:boolean;deadlineUnverified:boolean;approvalExpiredAtReceipt:boolean;actorId:string;
   fieldDiff:Record<string,{from:unknown;to:unknown}>;
 };
 export type Tabulation={bidder:string;amountCents:number;ours:boolean};
@@ -152,7 +152,7 @@ export const BidCommandSchema=z.discriminatedUnion('type',[
 export type BidCommand=z.infer<typeof BidCommandSchema>;
 export type CommandContext={
   now:string;actorId:string;role:Role;workspaceRevision?:number;bidRevision?:number;
-  approvals?:ApprovalRecord[];submissions?:SubmissionEvent[];outcomes?:OutcomeEvent[];idFactory?:()=>string;
+  approvals?:ApprovalRecord[];submissions?:SubmissionEvent[];outcomes?:OutcomeEvent[];idFactory?:()=>string;editorIdsSinceApproval?:string[];
 };
 export type BidMutation={bid:Bid;snapshot?:Snapshot;approvalRecord?:ApprovalRecord;submissionEvent?:SubmissionEvent;outcomeEvent?:OutcomeEvent};
 export type BidEnvelope={id:string;revision:number;data:Bid};
