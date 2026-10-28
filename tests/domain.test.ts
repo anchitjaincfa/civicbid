@@ -1,9 +1,9 @@
 import { describe,it,expect } from 'vitest';
-import {DateSchema,HttpsUrlSchema,InstantSchema,WorkspaceDataSchema,wellFormed,type BidInput,type CommandContext} from '../shared/model.js';
+import {DateSchema,HttpsUrlSchema,InstantSchema,RequirementSchema,WorkspaceDataSchema,wellFormed,type BidInput,type CommandContext} from '../shared/model.js';
 import {emptyWorkspace,emptyEstimate,currentApproval,instantMs,createBid,resolveDeadline,normalizeSource,sha256,canonicalJson,calculateEstimate,proposeRequirements,validateCitation,applyWorkspaceCommand,applyBidCommand,evaluateReadiness,buildArtifacts,digestArtifacts,deriveStage,resolveReportedTime,instantToLocalPrecise,exampleWorkspace,matchLead,instantToLocal} from '../shared/domain.js';
 const now='2026-10-28T17:00:00.000Z';
 const input=():BidInput=>({title:'Restroom pipe repairs',agency:'Test municipality',county:'Los Angeles',procurementType:'IFB',noticeStatus:'open',sourceId:'test:1',requiredClass:'C-36',dueLocal:'2026-11-04T14:00',dueTimezone:'America/Los_Angeles',deadlineOriginalText:'November 4 at 2pm',deadlineVerified:true,estimatedValueCents:1000000,workType:'construction',sourceText:'A valid C-36 plumbing license is required.\n',sourceUrl:'https://example.org/solicitation',sourceKind:'text',synthetic:false});
-const ctx=(extra:Partial<CommandContext>={}):CommandContext=>({now,actorId:'reviewer-1',role:'owner',workspaceRevision:2,bidRevision:3,...extra});
+const ctx=(extra:Partial<CommandContext>={}):CommandContext=>({now,actorId:'reviewer-1',role:'owner',workspaceRevision:2,bidRevision:3,approvals:[],submissions:[],outcomes:[],...extra});
 async function fixture(){
   const workspace=emptyWorkspace('Test plumbing');workspace.profile.companyName='Test plumbing';workspace.profile.licenseNumber='TEST123';workspace.profile.licenseExpiresOn='2027-12-31';
   workspace.documents=[{id:'license',label:'License evidence',kind:'license',reference:'TEST123',sourceUrl:'https://example.org/license',expiresOn:'2027-12-31',content:'License evidence fixture',verified:true}];
@@ -20,7 +20,7 @@ describe('schema, Unicode and timezone contracts',()=>{
     expect(InstantSchema.safeParse('2026-02-30T14:00:00Z').success).toBe(false);expect(InstantSchema.safeParse('2026-10-28T14:00:00').success).toBe(false);
   });
   it('rejects lone surrogates, normalizes only newlines and keeps NFC/NFD distinct',async()=>{
-    expect(wellFormed('\ud800')).toBe(false);expect(wellFormed('😀')).toBe(true);expect(()=>normalizeSource('\ud800')).toThrow();
+    expect(wellFormed('\ud800')).toBe(false);expect(wellFormed('NUL\u0000text')).toBe(false);expect(wellFormed('😀')).toBe(true);expect(()=>normalizeSource('\ud800')).toThrow();
     expect(normalizeSource('a\r\nb\rc')).toBe('a\nb\nc');expect(await sha256('é')).not.toBe(await sha256('e\u0301'));
   });
   it('rejects DST overlap and gap and converts normal California deadlines',()=>{
@@ -197,5 +197,23 @@ describe('receipt timestamp precision',()=>{
     expect(instantToLocalPrecise(sent)).toBe('2026-10-28T10:22:34.567');
     expect(resolveReportedTime(instantToLocalPrecise(sent))).toBe(sent);
     expect(()=>resolveReportedTime('2026-11-01T01:30:00.500')).toThrow(/ambiguous/);
+  });
+});
+
+describe('final review contracts',()=>{
+  it('canonicalizes immutable event timestamps and fails closed without approval history',async()=>{
+    const f=await fixture();const comma='2026-10-28T17:00:00,5Z';
+    const out=await applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx({now:comma}));
+    expect(out.approvalRecord?.approvedAt).toBe('2026-10-28T17:00:00.5Z');
+    await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx({approvals:undefined}))).rejects.toThrow(/history is required/);
+    expect(deriveStage(out.bid,false)).toBe('preparing');expect(deriveStage(out.bid,true)).toBe('approved');
+  });
+  it('pins applicability scope and rejects impossible wage dates and NUL before persistence',async()=>{
+    const f=await fixture();
+    expect(RequirementSchema.shape.applicability.options).toEqual(['unknown','required','not_applicable']);
+    const withDate=structuredClone(f.bid.estimate);withDate.wage.verifiedOn='2026-02-30';
+    expect(()=>calculateEstimate(withDate)).toThrow();
+    await expect(createBid({...input(),sourceText:'bad\u0000source'},now)).rejects.toThrow();
+    const canonical=exampleWorkspace('2026-10-28T22:30:00+05:30');expect(canonical.snapshots[0].observedAt).toBe('2026-10-28T17:00:00Z');
   });
 });
