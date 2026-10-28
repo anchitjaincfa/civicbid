@@ -68,6 +68,18 @@ const nowNumber=(value:string)=>instantMs(InstantSchema.parse(value));
 const newId=(ctx?:CommandContext)=>ctx?.idFactory?.()??crypto.randomUUID();
 const ensureEdit=(role:Role)=>{if(role==='viewer')fail('Viewer access cannot change records','FORBIDDEN',403);};
 const capValue=(v:bigint):number=>{if(v<0n||v>1000000000000n)fail('Estimate exceeds the 1,000,000,000,000-cent limit');return Number(v);};
+/** Parse a nonnegative decimal into exact scaled integer units; round half-up. */
+export function parseScaledDecimal(value:string,scaleDigits:number):number{
+  if(typeof value!=='string'||!Number.isInteger(scaleDigits)||scaleDigits<0||scaleDigits>9)fail('Invalid decimal scale');
+  const raw=value.trim();
+  if(raw.length>80||!/^\+?(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw))fail('Enter a nonnegative decimal without exponent notation');
+  const [whole,fraction='']=raw.replace(/^\+/,'').split('.');
+  const base=10n**BigInt(scaleDigits);
+  let result=BigInt(whole||'0')*base+BigInt(fraction.slice(0,scaleDigits).padEnd(scaleDigits,'0')||'0');
+  if(fraction.length>scaleDigits&&fraction.charCodeAt(scaleDigits)>=53)result+=1n;
+  if(result>BigInt(Number.MAX_SAFE_INTEGER))fail('Decimal value exceeds safe integer precision');
+  return Number(result);
+}
 export function calculateEstimate(input:Estimate){
   const estimate=EstimateSchema.parse(input);
   const lineTotals=estimate.lines.map(line=>{
@@ -206,7 +218,7 @@ export function deriveStage(bid:Bid,approvalCurrent=false):'saved'|'preparing'|'
   if(bid.outcomeStatus==='won')return 'won';
   if(bid.outcomeStatus==='lost'||bid.outcomeStatus==='withdrawn')return 'lost';
   if(bid.receiptHeadId)return 'submitted';
-  if(bid.handoffAt)return 'handed_off';
+  if(bid.handoffAt&&approvalCurrent)return 'handed_off';
   if(bid.decision==='no_bid')return 'no_bid';
   if(bid.approvalId&&approvalCurrent)return 'approved';
   return bid.decision==='bid'||bid.requirements.length>0||bid.estimate.lines.length>0?'preparing':'saved';
@@ -332,7 +344,8 @@ export async function applyBidCommand(workspace:WorkspaceData,input:Bid,snapshot
       }
       if(ctx.workspaceRevision===undefined||ctx.bidRevision===undefined)fail('Authoritative revisions are required for approval');
       const artifacts=buildArtifacts(workspace,bid,snapshots),digest=await digestArtifacts(artifacts);
-      const prior=approvals.find(a=>a.manifestHash===digest.hash&&instantMs(a.expiresAt)>now);
+      if(digest.hash!==command.expectedManifestHash)fail('The bid package changed since preview; reload and review it before approving','CONFLICT',409);
+      const prior=approvals.find(a=>a.manifestHash===digest.hash&&a.actorId===ctx.actorId&&instantMs(a.expiresAt)>now);
       if(prior){bid.approvalId=prior.id;break;}
       if(approvals.length>=10)fail('This bid reached its 10 immutable approval records; create a new bid for further revisions','LIMIT',409);
       const record:ApprovalRecord={id:newId(ctx),bidId:bid.id,manifestHash:digest.hash,manifest:digest.manifest,artifacts,
@@ -377,7 +390,7 @@ export async function applyBidCommand(workspace:WorkspaceData,input:Bid,snapshot
       out.outcomeEvent=event;bid.outcomeHeadId=event.id;bid.outcomeStatus=event.status;break;
     }
   }
-  if(changesPacket){bid.approvalId='';bid.lastEditorId=ctx.actorId;}
+  if(changesPacket){bid.approvalId='';bid.handoffAt='';bid.lastEditorId=ctx.actorId;}
   bid.synthetic=workspace.synthetic||input.synthetic;bid.updatedAt=ctx.now;
   out.bid=validateBid(bid);return out;
 }

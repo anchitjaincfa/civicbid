@@ -1,6 +1,6 @@
 import { describe,it,expect } from 'vitest';
 import {DateSchema,HttpsUrlSchema,InstantSchema,RequirementSchema,WorkspaceDataSchema,wellFormed,type BidInput,type CommandContext} from '../shared/model.js';
-import {emptyWorkspace,emptyEstimate,currentApproval,instantMs,createBid,resolveDeadline,normalizeSource,sha256,canonicalJson,calculateEstimate,proposeRequirements,validateCitation,applyWorkspaceCommand,applyBidCommand,evaluateReadiness,buildArtifacts,digestArtifacts,deriveStage,resolveReportedTime,instantToLocalPrecise,exampleWorkspace,matchLead,instantToLocal} from '../shared/domain.js';
+import {emptyWorkspace,emptyEstimate,parseScaledDecimal,currentApproval,instantMs,createBid,resolveDeadline,normalizeSource,sha256,canonicalJson,calculateEstimate,proposeRequirements,validateCitation,applyWorkspaceCommand,applyBidCommand,evaluateReadiness,buildArtifacts,digestArtifacts,deriveStage,resolveReportedTime,instantToLocalPrecise,exampleWorkspace,matchLead,instantToLocal} from '../shared/domain.js';
 const now='2026-10-28T17:00:00.000Z';
 const input=():BidInput=>({title:'Restroom pipe repairs',agency:'Test municipality',county:'Los Angeles',procurementType:'IFB',noticeStatus:'open',sourceId:'test:1',requiredClass:'C-36',dueLocal:'2026-11-04T14:00',dueTimezone:'America/Los_Angeles',deadlineOriginalText:'November 4 at 2pm',deadlineVerified:true,estimatedValueCents:1000000,workType:'construction',sourceText:'A valid C-36 plumbing license is required.\n',sourceUrl:'https://example.org/solicitation',sourceKind:'text',synthetic:false});
 const ctx=(extra:Partial<CommandContext>={}):CommandContext=>({now,actorId:'reviewer-1',role:'owner',workspaceRevision:2,bidRevision:3,approvals:[],submissions:[],outcomes:[],...extra});
@@ -12,6 +12,9 @@ async function fixture(){
   bid.requirementsReviewedSnapshotId=snapshot.id;bid.itemsReviewed=true;bid.sourceCheckedAt=now;bid.addendaCheckedAt=now;bid.decision='bid';
   bid.estimate={...emptyEstimate(),overheadBps:0,contingencyBps:0,marginBps:2000,lines:[{id:'line-1',item:'1',description:'Labor',category:'labor',quantityMilli:1000,unitCents:10000,burdenBps:0}],wage:{required:'yes',reason:'',county:'Los Angeles',craft:'Plumber',determination:'Fixture determination',sourceUrl:'https://example.org/wage',issueDate:'2026-01-01',verifiedOn:'2026-10-28',baseCents:6000,fringeCents:2500,enteredRateCents:10000}};
   return {workspace,bid,snapshot,snapshots:[snapshot]};
+}
+async function approvalCommand(workspace:ReturnType<typeof emptyWorkspace>,bid:Awaited<ReturnType<typeof createBid>>['bid'],snapshots:Awaited<ReturnType<typeof createBid>>['snapshot'][]){
+  return {type:'approve' as const,expectedManifestHash:(await digestArtifacts(buildArtifacts(workspace,bid,snapshots))).hash};
 }
 describe('schema, Unicode and timezone contracts',()=>{
   it('rejects invalid dates without throwing, credentialed URLs and timezone-free instants',()=>{
@@ -91,9 +94,9 @@ describe('readiness and role authority',()=>{
   });
   it('denies viewers, editor approvals, synthetic approvals and optional self-review',async()=>{
     const f=await fixture();expect(()=>applyWorkspaceCommand(f.workspace,{type:'rename',name:'bad'},ctx({role:'viewer'}))).toThrow(/Viewer/);
-    await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx({role:'editor'}))).rejects.toThrow(/reviewer/);
-    f.workspace.synthetic=true;await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx())).rejects.toThrow(/Sample/);
-    f.workspace.synthetic=false;f.workspace.settings.separationOfDuties=true;f.bid.lastEditorId='reviewer-1';await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx({editorIdsSinceApproval:['reviewer-1']}))).rejects.toThrow(/different reviewer/);
+    await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx({role:'editor'}))).rejects.toThrow(/reviewer/);
+    f.workspace.synthetic=true;await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx())).rejects.toThrow(/Sample/);
+    f.workspace.synthetic=false;f.workspace.settings.separationOfDuties=true;f.bid.lastEditorId='reviewer-1';await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx({editorIdsSinceApproval:['reviewer-1']}))).rejects.toThrow(/different reviewer/);
   });
   it('invalidates current approval and review when source or addenda change',async()=>{
     const f=await fixture();f.bid.approvalId='old';
@@ -105,27 +108,27 @@ describe('readiness and role authority',()=>{
 });
 describe('frozen approval and append-only receipt/outcome history',()=>{
   it('dedupes active identical approval and permits a fresh approval after expiry',async()=>{
-    const f=await fixture();const first=await applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx());const approval=first.approvalRecord!;
+    const f=await fixture();const first=await applyBidCommand(f.workspace,f.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx());const approval=first.approvalRecord!;
     expect((await digestArtifacts(approval.artifacts)).hash).toBe(approval.manifestHash);
-    const repeat=await applyBidCommand(f.workspace,first.bid,f.snapshots,{type:'approve'},ctx({approvals:[approval]}));expect(repeat.approvalRecord).toBeUndefined();expect(repeat.bid.approvalId).toBe(approval.id);
+    const repeat=await applyBidCommand(f.workspace,first.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx({approvals:[approval]}));expect(repeat.approvalRecord).toBeUndefined();expect(repeat.bid.approvalId).toBe(approval.id);
     const later='2026-10-29T18:00:00Z';const refreshed={...first.bid,sourceCheckedAt:later,addendaCheckedAt:later};
-    const fresh=await applyBidCommand(f.workspace,refreshed,f.snapshots,{type:'approve'},ctx({now:later,approvals:[approval]}));expect(fresh.approvalRecord?.manifestHash).toBe(approval.manifestHash);expect(fresh.approvalRecord?.id).not.toBe(approval.id);
+    const fresh=await applyBidCommand(f.workspace,refreshed,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx({now:later,approvals:[approval]}));expect(fresh.approvalRecord?.manifestHash).toBe(approval.manifestHash);expect(fresh.approvalRecord?.id).not.toBe(approval.id);
   });
   it('records a historical package after later edits and keeps old artifact bytes',async()=>{
-    const f=await fixture();const result=await applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx());const approval=result.approvalRecord!;
+    const f=await fixture();const result=await applyBidCommand(f.workspace,f.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx());const approval=result.approvalRecord!;
     const changed=await applyBidCommand(f.workspace,result.bid,f.snapshots,{type:'narrative',text:'Later revision'},ctx({now:'2026-10-29T17:00:00Z'}));
     const receipt=await applyBidCommand(f.workspace,changed.bid,f.snapshots,{type:'recordReceipt',approvalId:approval.id,receivedAt:'2026-10-28T18:00:00Z',method:'Portal',confirmation:'TEST1',receiptUrl:'',notes:'User-reported',supersedesId:'',correctionReason:''},ctx({now:'2026-10-30T17:00:00Z',approvals:[approval]}));
     expect(changed.bid.approvalId).toBe('');expect(receipt.submissionEvent?.approvalId).toBe(approval.id);expect(deriveStage(receipt.bid)).toBe('submitted');expect(approval.artifacts.some(a=>a.content.includes('Later revision'))).toBe(false);
   });
   it('accepts honest late reports with flags but refuses future and preapproval timestamps',async()=>{
-    const f=await fixture();const first=await applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx());const approval=first.approvalRecord!;
+    const f=await fixture();const first=await applyBidCommand(f.workspace,f.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx());const approval=first.approvalRecord!;
     const command={type:'recordReceipt' as const,approvalId:approval.id,receivedAt:'2026-11-04T23:00:00Z',method:'Portal',confirmation:'LATE',receiptUrl:'',notes:'',supersedesId:'',correctionReason:''};
     const late=await applyBidCommand(f.workspace,first.bid,f.snapshots,command,ctx({now:'2026-11-05T17:00:00Z',approvals:[approval]}));expect(late.submissionEvent?.reportedLate).toBe(true);expect(late.submissionEvent?.approvalExpiredAtReceipt).toBe(true);
     await expect(applyBidCommand(f.workspace,first.bid,f.snapshots,{...command,receivedAt:'2027-01-01T00:00:00Z'},ctx({approvals:[approval]}))).rejects.toThrow(/between approval and now/);
     await expect(applyBidCommand(f.workspace,first.bid,f.snapshots,{...command,receivedAt:'2026-10-27T00:00:00Z'},ctx({approvals:[approval]}))).rejects.toThrow(/between approval and now/);
   });
   it('rejects correction forks and records outcomes against a particular receipt',async()=>{
-    const f=await fixture();const approved=await applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx());const approval=approved.approvalRecord!;
+    const f=await fixture();const approved=await applyBidCommand(f.workspace,f.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx());const approval=approved.approvalRecord!;
     const command={type:'recordReceipt' as const,approvalId:approval.id,receivedAt:now,method:'Portal',confirmation:'ONE',receiptUrl:'',notes:'',supersedesId:'',correctionReason:''};
     const one=await applyBidCommand(f.workspace,approved.bid,f.snapshots,command,ctx({approvals:[approval]}));const original=one.submissionEvent!;
     await expect(applyBidCommand(f.workspace,one.bid,f.snapshots,command,ctx({approvals:[approval],submissions:[original]}))).rejects.toThrow(/history changed/);
@@ -158,11 +161,11 @@ describe('Claude review regression cases',()=>{
     const f=await fixture();
     expect(()=>applyWorkspaceCommand(f.workspace,{type:'settings',settings:{...f.workspace.settings,separationOfDuties:false}},ctx({role:'editor'}))).toThrow(/owner/);
     f.workspace.settings.separationOfDuties=true;
-    await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx())).rejects.toThrow(/history is unavailable/);
-    await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx({editorIdsSinceApproval:['reviewer-1','another']}))).rejects.toThrow(/different reviewer/);
+    await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx())).rejects.toThrow(/history is unavailable/);
+    await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx({editorIdsSinceApproval:['reviewer-1','another']}))).rejects.toThrow(/different reviewer/);
   });
   it('invalidates stale hashes before a tracked handoff while official links stay separate',async()=>{
-    const f=await fixture();const result=await applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx());const approvals=[result.approvalRecord!];
+    const f=await fixture();const result=await applyBidCommand(f.workspace,f.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx());const approvals=[result.approvalRecord!];
     expect(await currentApproval(f.workspace,result.bid,f.snapshots,approvals,now)).not.toBeNull();
     f.workspace.documents[0].content='Changed evidence bytes';
     expect(await currentApproval(f.workspace,result.bid,f.snapshots,approvals,now)).toBeNull();
@@ -203,9 +206,9 @@ describe('receipt timestamp precision',()=>{
 describe('final review contracts',()=>{
   it('canonicalizes immutable event timestamps and fails closed without approval history',async()=>{
     const f=await fixture();const comma='2026-10-28T17:00:00,5Z';
-    const out=await applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx({now:comma}));
+    const out=await applyBidCommand(f.workspace,f.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx({now:comma}));
     expect(out.approvalRecord?.approvedAt).toBe('2026-10-28T17:00:00.5Z');
-    await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,{type:'approve'},ctx({approvals:undefined}))).rejects.toThrow(/history is required/);
+    await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx({approvals:undefined}))).rejects.toThrow(/history is required/);
     expect(deriveStage(out.bid,false)).toBe('preparing');expect(deriveStage(out.bid,true)).toBe('approved');
   });
   it('pins applicability scope and rejects impossible wage dates and NUL before persistence',async()=>{
@@ -215,5 +218,35 @@ describe('final review contracts',()=>{
     expect(()=>calculateEstimate(withDate)).toThrow();
     await expect(createBid({...input(),sourceText:'bad\u0000source'},now)).rejects.toThrow();
     const canonical=exampleWorkspace('2026-10-28T22:30:00+05:30');expect(canonical.snapshots[0].observedAt).toBe('2026-10-28T17:00:00Z');
+  });
+});
+
+describe('final integration review guards',()=>{
+  it('binds approval to the exact preview hash under authoritative current evidence',async()=>{
+    const f=await fixture();const preview=await approvalCommand(f.workspace,f.bid,f.snapshots);
+    f.workspace.documents[0].content='Company evidence changed after preview';
+    await expect(applyBidCommand(f.workspace,f.bid,f.snapshots,preview,ctx())).rejects.toMatchObject({code:'CONFLICT',status:409});
+    expect((await applyBidCommand(f.workspace,f.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx())).approvalRecord).toBeDefined();
+  });
+  it('does not attribute a different reviewer’s approval to an earlier signer',async()=>{
+    const f=await fixture();const command=await approvalCommand(f.workspace,f.bid,f.snapshots);
+    const first=await applyBidCommand(f.workspace,f.bid,f.snapshots,command,ctx());
+    const second=await applyBidCommand(f.workspace,first.bid,f.snapshots,command,ctx({actorId:'reviewer-2',approvals:[first.approvalRecord!]}));
+    expect(second.approvalRecord?.actorId).toBe('reviewer-2');expect(second.approvalRecord?.id).not.toBe(first.approvalRecord!.id);
+  });
+  it('clears current handoff status after a packet edit but preserves immutable review history',async()=>{
+    const f=await fixture();const approved=await applyBidCommand(f.workspace,f.bid,f.snapshots,await approvalCommand(f.workspace,f.bid,f.snapshots),ctx());
+    const handed=await applyBidCommand(f.workspace,approved.bid,f.snapshots,{type:'handoff'},ctx({approvals:[approved.approvalRecord!]}));
+    expect(deriveStage(handed.bid,true)).toBe('handed_off');expect(deriveStage(handed.bid,false)).toBe('preparing');
+    const edited=await applyBidCommand(f.workspace,handed.bid,f.snapshots,{type:'narrative',text:'Updated scope'},ctx());
+    expect(edited.bid.approvalId).toBe('');expect(edited.bid.handoffAt).toBe('');
+    expect(approved.approvalRecord?.artifacts.length).toBeGreaterThan(0);
+  });
+  it('parses human decimal money, quantities and percentages without binary floating rounding',()=>{
+    expect(parseScaledDecimal('1.005',2)).toBe(101);expect(parseScaledDecimal('2.675',2)).toBe(268);
+    expect(parseScaledDecimal('.5',2)).toBe(50);expect(parseScaledDecimal('0.0005',3)).toBe(1);
+    expect(parseScaledDecimal('12.345',2)).toBe(1235);expect(parseScaledDecimal(' +1. ',2)).toBe(100);
+    expect(parseScaledDecimal('90071992547409.91',2)).toBe(Number.MAX_SAFE_INTEGER);
+    for(const v of ['-1','1e3','NaN','Infinity','.', '0'.repeat(81),'90071992547409.92'])expect(()=>parseScaledDecimal(v,2)).toThrow();
   });
 });
