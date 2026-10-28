@@ -28,6 +28,7 @@ jobs:
           --health-retries 5
     env:
       MIGRATION_DATABASE_URL: postgres://civicbid_owner:ci-only-owner@127.0.0.1:5432/civicbid
+      TEST_OWNER_DATABASE_URL: postgres://civicbid_owner:ci-only-owner@127.0.0.1:5432/civicbid
       RUNTIME_DATABASE_PASSWORD: ci-only-civicbid
       APP_DATABASE_URL: postgres://civicbid_app:ci-only-civicbid@127.0.0.1:5432/civicbid
       IP_HASH_SALT: ci-only-fixed-salt-not-used-in-production
