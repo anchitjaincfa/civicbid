@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { Temporal } from '@js-temporal/polyfill';
 
 // Text offsets are UTF-16 code units. Sources normalize line endings before citation.
 export const wellFormed = (value: string) => {
@@ -11,10 +12,10 @@ export const text = (max=500) => z.string().max(max).refine(wellFormed,'Text con
 export const IdSchema = text(100).min(1);
 export const RoleSchema = z.enum(['owner','editor','reviewer','viewer']);
 export type Role = z.infer<typeof RoleSchema>;
-export const HttpsUrlSchema = text(2000).refine(v => {if (!v) return true; try{return new URL(v).protocol==='https:';}catch{return false;}}, 'Use an HTTPS URL');
-export const InstantSchema = text(40).refine(v => /^\d{4}-\d{2}-\d{2}T/.test(v) && /(?:Z|[+-]\d{2}:\d{2})$/.test(v) && Number.isFinite(Date.parse(v)), 'Use an ISO instant with timezone');
+export const HttpsUrlSchema = text(2000).refine(v => {if (!v) return true; try{const u=new URL(v);return u.protocol==='https:'&&!u.username&&!u.password;}catch{return false;}}, 'Use an HTTPS URL');
+export const InstantSchema = text(40).refine(v => {try {Temporal.Instant.from(v);return /(?:Z|[+-]\d{2}:\d{2})$/.test(v);}catch{return false;}}, 'Use an ISO instant with timezone');
 export const OptionalInstantSchema = z.union([z.literal(''),InstantSchema]);
-export const DateSchema = text(10).refine(v => !v || (/^\d{4}-\d{2}-\d{2}$/.test(v) && new Date(v+'T00:00:00Z').toISOString().slice(0,10)===v), 'Use YYYY-MM-DD');
+export const DateSchema = text(10).refine(v => (()=>{if(!v)return true;try{return /^\d{4}-\d{2}-\d{2}$/.test(v)&&new Date(v+'T00:00:00Z').toISOString().slice(0,10)===v;}catch{return false;}})(), 'Use YYYY-MM-DD');
 export const CentsSchema = z.number().int().min(0).max(1e12);
 export const ProfileSchema = z.object({
   companyName:text(160), contactName:text(160), email:text(254), phone:text(50),

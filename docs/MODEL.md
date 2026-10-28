@@ -20,7 +20,7 @@ WorkspaceEnvelope = {workspaceId, role, actorId, workspace:WorkspaceData, revisi
 - validateCitation(requirement,snapshots,bidId?): boolean; UTF16 offsets, exact slice, same bid when supplied.
 - deriveStage(bid): 'saved'|'preparing'|'approved'|'handed_off'|'submitted'|'won'|'lost'|'no_bid'. Working approval may be stale: additionally evaluateReadiness and approval manifest on export.
 - matchLead(profile,lead): {score:number,reasons:string[],warnings:string[]}; score is discovery fit only.
-- buildArtifacts(workspace,bid,snapshots): Artifact[] {path,content,mime}; excludes approvals/events/updatedAt, unrelated lists/settings and dynamic clocks. All export bytes are explicitly DRAFT / internal worksheets; approved response envelope plus signed-off manifest supplies review state rather than changing approved bytes after hashing.
+- buildArtifacts(workspace,bid,snapshots): Artifact[] {path,content,mime}; excludes approvals/events/updatedAt, unrelated lists/settings and dynamic clocks. Sample artifacts are explicitly SAMPLE/DRAFT. Non-sample bytes say INTERNAL PREPARATION PACKET; approval state belongs to the external review manifest, so approving never changes artifact bytes or invalidates its own hash.
 - digestArtifacts(artifacts): Promise<{hash,manifest:ManifestEntry[]}>; version v1, SHA256, path-sorted manifest encoded using canonicalJson. WebCrypto (global crypto) supported in browser and Node24. Shared modules use no Node imports.
 - canonicalJson(value): string; sorted object keys, no Unicode normalization, finite safe integers only; project format, not RFC8785.
 - normalizeSource(text), sha256(text): source helper functions.
