@@ -140,3 +140,43 @@ The following journeys are all present and coherent within the declared limits, 
 No local build or test was run. Parent owns merged-tree cloud TypeScript/build, browser desktop/mobile and production verification. This review is evidence of review and fixes, not a claim those checks passed.
 
 Additional accessibility/integration refinements: text contrast on white and muted panels raised; mobile navigation has hidden/offscreen semantics, Escape/close controls; current approval is recomputed for each bid using the shared validator every 30 seconds and after envelope changes, so stage labels do not trust stale approval IDs. New precision helpers and historic packet endpoint match final domain/API contracts.
+
+## Final integration review
+
+Actual tool-disabled Claude Code session d2baa83a-a92a-4782-a446-be183e4ba1f8.
+
+# CivicBid UI integration review: final fixes
+
+## Verdict: no confirmed release blockers in the code shown
+
+I found nothing in this code that breaks correctness or precision. Two items are blockers only if the code you didn't include behaves badly. Verify both before release.
+
+### Conditional blockers (verify outside this excerpt)
+
+1. **A: the auto-load trigger isn't in this excerpt.** The approve modal renders whatever is in `packet` state. Nothing shown calls `getPacket('draft')` when `modal==='approve'` opens, or clears `packet` first. If the opener sets the modal before calling `getPacket`, the first render can show a stale packet with an enabled approve button. That packet could be from another bid, or an earlier `'approved'`-mode fetch from `downloadPacket` or post-approve. The server's hash comparison under lock will reject it, so this can't corrupt data. It does break the requirement that the user "submits the exact displayed hash" of the current preview. The opener should do `setPacket(null); setPacketLoading(true)` synchronously, then call `getPacket('draft')`.
+   - Also note that `packetLoading` is a single boolean. With overlapping `getPacket` calls (auto-load plus Refresh), the first call's `finally` re-enables the button while the second call is still in flight. The server still protects against a wrong hash.
+
+2. **C: empty receipt time.** Neither `receivedLocal` nor `receivedIso` is `required`. If both are blank, the code calls `resolveReportedTime('')`. That must throw. If it falls back to `now()` or returns `''` and the server defaults the time, you've fabricated a timestamp. Confirm it throws, or add a client check such as "Enter local time or an ISO instant." Also confirm that `resolveReportedTime` accepts all three `datetime-local` formats browsers emit with `step="0.001"`: `HH:mm`, `HH:mm:ss`, and `HH:mm:ss.SSS`.
+
+### Verified correct
+
+- **C:** New receipts default to a blank local time. The ISO label matches exactly and takes precedence. The caption makes no tolerance claim.
+- **D:** Money, bps, and quantity values all go through `parseScaledDecimal`, including CSV rows and outcome tabulation. Switching category zeroes burden for non-labor lines, and the burden input is disabled for them. The CSV import validates every row before replacing the draft. Display uses `cents/100`, which is exact for safe-range integers.
+- **E:** When editing, `sourceUrl` comes from `initial`, the input is hidden, and the caption points to Replace source text. `sourceText` is preserved.
+- **F:** Activity order is correct for both cloud and sample data. The outcome default is `initial?.submissionEventId || headId`, so corrections keep the historical reference.
+- **Suggestions:** The UI shows the mode and the server's warning, and nothing is auto-confirmed in the code shown.
+
+### Non-blocking issues (fix later if convenient)
+
+- **Correcting a receipt in the repeated DST hour.** The local field is prefilled from `instantToLocalPrecise(initial.receivedAt)`. If the original instant falls in the repeated 01:xx hour on 2026-11-01, `resolveReportedTime` rejects the prefill. Any correction, even a notes-only one, then fails until the user types the ISO instant. One fix is to prefill `receivedIso` instead of local time when the instant is ambiguous.
+- **Controlled number inputs snap to 0 when cleared.** Clearing a cost or quantity field gives `''`, then `'0'`, then the field shows `0`. Some browsers also report `''` for a partial entry like `1.`, so the same snap happens mid-typing. This is annoying to use but loses no precision.
+- **Generic CSV errors.** `parseScaledDecimal` throws while the candidate row is built, before the per-row `try`. A bad number shows the generic domain error, not "CSV row N". Category and burden cells aren't trimmed, though headers are.
+- **"Superseded" mislabel.** If `headId` is undefined, every receipt option is labeled "superseded".
+- **Stale suggestions after a snapshot change.** A suggestion response for an old snapshot can land after the snapshot changes. The quote/position check in `RequirementForm` catches it, so nothing wrong is saved.
+- **Raw validation errors.** A `ZodError` from `InstantSchema.parse` shows its raw JSON message in the error banner.
+
+### Final integration disposition
+
+Both conditional blockers are addressed: approval opener clears packet and synchronously starts a fresh current preview before any confirm can enable; request sequence IDs prevent overlapping preview completions from re-enabling stale state. The exact displayed hash is sent as expectedManifestHash and the domain compares it under the server lock. Receipt fields explicitly reject a missing timestamp; no current-time default or server tolerance is fabricated. New local input is blank; ISO-with-offset is an alternative with exact accessible label. Corrections in an ambiguous DST hour prefill the original explicit instant rather than an unresolvable local hour. All numeric string inputs and CSV values use the domain BigInt decimal parser; nonlabor burden is disabled and zeroed when changing category. Edit-details no longer offers a dropped source URL field. Cloud activity preserves server newest-first order; sample append order reverses. CSV validation catches numeric errors with row context and trims import cells. Stale suggestion responses are scoped to the requested active bid and snapshot. The optional configured extractor is reachable in cloud mode and displays actual deterministic/model mode plus warnings; no item is auto-confirmed.
+
+Observed parent browser integration verified sample workflow and discovery fixtures on desktop Chromium/mobile WebKit. Parent found a Today muted-text contrast of 4.41; --muted was darkened to #5f6c6b. Cloud retention copy now states 90 days without a saved change, matching write-based expiry. Parent owns final reruns; this record does not claim those reruns passed.
