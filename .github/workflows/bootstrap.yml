@@ -1,21 +1,65 @@
-name: Cloud bootstrap
-on: workflow_dispatch
+name: Integration component verification
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
 permissions:
-  contents: write
+  contents: read
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  lockfile:
+  verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: civicbid
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      MIGRATION_DATABASE_URL: postgres://civicbid_owner:ci-only-owner@127.0.0.1:5432/civicbid
+      RUNTIME_DATABASE_PASSWORD: ci-only-civicbid
+      APP_DATABASE_URL: postgres://civicbid_app:ci-only-civicbid@127.0.0.1:5432/civicbid
+      IP_HASH_SALT: ci-only-fixed-salt-not-used-in-production
+      NODE_ENV: test
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24'
-      - run: npm install --package-lock-only --ignore-scripts
-      - run: |
-          git config user.name "CivicBid CI"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add package-lock.json
-          if ! git diff --cached --quiet; then
-            git commit -m "build: lock dependencies in cloud runner"
-            git push
-          fi
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npx tsc --noEmit -p tsconfig.shared.json
+      - name: Prepare non-superuser migration owner
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h 127.0.0.1 -U postgres -d civicbid -v ON_ERROR_STOP=1 -c "CREATE ROLE civicbid_owner LOGIN CREATEROLE NOSUPERUSER INHERIT PASSWORD 'ci-only-owner';"
+          psql -h 127.0.0.1 -U postgres -d civicbid -v ON_ERROR_STOP=1 -c "ALTER DATABASE civicbid OWNER TO civicbid_owner;"
+      - run: npm run migrate
+      - run: npm run migrate
+      - run: npm test
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm run build
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: cloud-browser-evidence
+          path: |
+            playwright-report
+            test-results
+          retention-days: 7
