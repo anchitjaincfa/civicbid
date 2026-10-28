@@ -4,7 +4,7 @@ import {randomBytes,randomUUID,createHmac} from 'node:crypto';
 import type {IncomingMessage,ServerResponse} from 'node:http';
 import {WorkspaceDataSchema,BidSchema,BidInputSchema,BidCommandSchema,WorkspaceCommandSchema,RoleSchema,text} from '../shared/model.js';
 import type {WorkspaceEnvelope,WorkspaceData,Snapshot,ApprovalRecord,SubmissionEvent,OutcomeEvent,Role,Bid,CommandContext} from '../shared/model.js';
-import {emptyWorkspace,exampleWorkspace,createBid,applyWorkspaceCommand,applyBidCommand,evaluateReadiness,buildArtifacts,digestArtifacts,canonicalJson,sha256,normalizeSource,proposeRequirements,validateCitation} from '../shared/domain.js';
+import {emptyWorkspace,exampleWorkspace,createBid,applyWorkspaceCommand,applyBidCommand,evaluateReadiness,buildArtifacts,digestArtifacts,canonicalJson,sha256,normalizeSource,proposeRequirements,validateCitation,currentApproval,instantMs} from '../shared/domain.js';
 import {ApiError,authenticate,lockWorkspace,appendAudit,probeRuntime,hashKey,createPool} from './db.js';
 import type {Actor,Db} from './db.js';
 import {loadSources} from './sources.js';
@@ -22,6 +22,7 @@ const KeyRevokeRequest=z.object({id:UUID}).strict();
 const ExtractRequest=z.object({bidId:UUID,snapshotId:UUID}).strict();
 const DeleteRequest=z.object({confirm:z.literal('DELETE')}).strict();
 const MAX_ENVELOPE=3000000;
+const MAX_WORKING_STORAGE=2700000;
 const MAX_BIDS=50,MAX_SNAPSHOTS_PER_BID=20,MAX_APPROVALS_PER_BID=10;
 export function parse<T>(schema:z.ZodType<T>,body:unknown):T{
  const result=schema.safeParse(body);if(!result.success){const issue=result.error.issues[0];throw new ApiError(400,'VALIDATION',issue?.message??'Invalid request',issue?.path.join('.'));}return result.data;
@@ -30,7 +31,8 @@ function requireRole(actor:Actor,roles:Role[]){if(!roles.includes(actor.role))th
 function cas(expected:number,current:number){if(expected!==current)throw new ApiError(409,'REVISION_CONFLICT','This record changed in another session. Reload before applying your changes.');}
 function byteLimit(value:unknown,max:number,label:string){if(Buffer.byteLength(JSON.stringify(value),'utf8')>max)throw new ApiError(413,'SIZE_LIMIT',label+' exceeds the size limit');}
 async function body(req:Request):Promise<unknown>{
- if(req.body!==undefined){byteLimit(req.body,1000000,'Request');return typeof req.body==='string'?JSON.parse(req.body):req.body;}
+ let provided:unknown;try{provided=req.body;}catch{throw new ApiError(400,'INVALID_JSON','Request body must be JSON');}
+ if(provided!==undefined){byteLimit(provided,1000000,'Request');if(typeof provided!=='string')return provided;try{return JSON.parse(provided);}catch{throw new ApiError(400,'INVALID_JSON','Request body must be JSON');}}
  let size=0;const chunks:Buffer[]=[];for await(const chunk of req){const b=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);size+=b.length;if(size>1000000)throw new ApiError(413,'SIZE_LIMIT','Request exceeds 1MB');chunks.push(b);}
  const source=Buffer.concat(chunks).toString('utf8');try{return source?JSON.parse(source):{};}catch{throw new ApiError(400,'INVALID_JSON','Request body must be JSON');}
 }
@@ -42,15 +44,14 @@ function originAllowed(req:Request,env:Env){
  }catch{return false;}
 }
 function domainError(e:unknown):never{
- if(e instanceof ApiError)throw e;
- if(e instanceof z.ZodError)throw e;
- const tagged=e as {status?:unknown;code?:unknown};if(typeof tagged?.status==='number'&&typeof tagged?.code==='string'&&e instanceof Error)throw new ApiError(tagged.status,tagged.code,e.message);
- const message=e instanceof Error?e.message:'Command could not be applied';
- if(/forbidden|role|viewer|owner|reviewer|permission|synthetic|sample/i.test(message))throw new ApiError(403,'FORBIDDEN',message);
- if(/conflict|supersed|current head/i.test(message))throw new ApiError(409,'REVISION_CONFLICT',message);
- throw new ApiError(400,'INVALID_COMMAND',message);
+ if(e instanceof ApiError||e instanceof z.ZodError)throw e;
+ const tagged=e as {status?:unknown;code?:unknown};
+ if(typeof tagged?.status==='number'&&typeof tagged?.code==='string'&&e instanceof Error)throw new ApiError(tagged.status,tagged.code,e.message);
+ throw new ApiError(500,'INTERNAL_ERROR','The command could not be processed');
 }
 export class ApiService{
+ private healthCache?:{until:number;value:{ok:boolean;database:boolean;runtimeRestricted:boolean;extractorConfigured:boolean}};
+ private healthPending?:Promise<{ok:boolean;database:boolean;runtimeRestricted:boolean;extractorConfigured:boolean}>;
  constructor(public pool:pg.Pool|null=createPool(),public env:Env=process.env,public now:()=>string=()=>new Date().toISOString()){}
  async connection(){if(!this.pool)throw new ApiError(503,'DATABASE_UNAVAILABLE','Cloud workspace storage is not configured; the sample desk remains available');return this.pool.connect();}
  async envelope(db:Db,actor:Actor):Promise<WorkspaceEnvelope>{
@@ -81,9 +82,24 @@ export class ApiService{
   }catch(e){await db.query('ROLLBACK').catch(()=>{});throw e;}finally{db.release();}
  }
  async health(){
-  let database=false,runtimeRestricted=false;const db=await this.connection().catch(()=>null);
-  if(db){try{const probe=await probeRuntime(db);database=true;runtimeRestricted=probe.restricted&&probe.attempted===2;}catch{}finally{db.release();}}
-  return {ok:database&&runtimeRestricted,database,runtimeRestricted,extractorConfigured:!!(this.env.ANTHROPIC_API_KEY&&this.env.ANTHROPIC_MODEL)};
+  if(this.healthCache&&this.healthCache.until>Date.now())return this.healthCache.value;
+  if(this.healthPending)return this.healthPending;
+  const pending=(async()=>{
+   let database=false,runtimeRestricted=false;const db=await this.connection().catch(()=>null);
+   if(db){try{const probe=await probeRuntime(db);database=true;runtimeRestricted=probe.restricted&&probe.attempted===2;}catch{}finally{db.release();}}
+   const value={ok:database&&runtimeRestricted,database,runtimeRestricted,extractorConfigured:!!(this.env.ANTHROPIC_API_KEY&&this.env.ANTHROPIC_MODEL)};
+   this.healthCache={until:Date.now()+(value.ok?60000:5000),value};return value;
+  })();this.healthPending=pending;try{return await pending;}finally{this.healthPending=undefined;}
+ }
+ async assertStorageBudget(db:Db,workspaceId:string){
+  const result=await db.query(`SELECT
+   coalesce((SELECT octet_length(data::text) FROM workspaces WHERE id=$1),0)
+   +coalesce((SELECT sum(octet_length(data::text)) FROM bids WHERE workspace_id=$1),0)
+   +coalesce((SELECT sum(octet_length(data::text)) FROM snapshots WHERE workspace_id=$1),0)
+   +coalesce((SELECT sum(octet_length((data-'artifacts')::text)) FROM approval_records WHERE workspace_id=$1),0)
+   +coalesce((SELECT sum(octet_length(data::text)) FROM submission_events WHERE workspace_id=$1),0)
+   +coalesce((SELECT sum(octet_length(data::text)) FROM outcome_events WHERE workspace_id=$1),0) AS bytes`,[workspaceId]);
+  if(Number(result.rows[0].bytes)>MAX_WORKING_STORAGE)throw new ApiError(413,'WORKSPACE_QUOTA','This workspace reached its 2.7MB working-data and source-history quota. Reduce editable text or use another workspace; immutable history is retained.');
  }
  async throttle(db:Db,req:Request,now:string){
   const salt=this.env.IP_HASH_SALT;if(!salt)throw new ApiError(503,'CREATE_UNAVAILABLE','Cloud workspace creation requires server throttle configuration');
@@ -114,7 +130,7 @@ export class ApiService{
    for(const bid of sampleBids)await db.query('INSERT INTO bids(id,workspace_id,data,revision,created_at,updated_at) VALUES($1,$2,$3,0,$4,$4)',[bid.id,id,JSON.stringify(BidSchema.parse(bid)),now]);
    for(const snapshot of sampleSnapshots)await this.insertSnapshot(db,id,snapshot,now);
    await appendAudit(db,actor,data.copyExample?'workspace.sampleCopy':'workspace.created',{synthetic:workspace.synthetic},undefined,now);
-   const envelope=await this.envelope(db,actor);await db.query('COMMIT');return {...envelope,key};
+   await this.assertStorageBudget(db,id);const envelope=await this.envelope(db,actor);await db.query('COMMIT');return {...envelope,key};
   }catch(e){await db.query('ROLLBACK').catch(()=>{});throw e;}finally{db.release();}
  }
  async insertSnapshot(db:Db,workspaceId:string,snapshot:Snapshot,now:string){
@@ -122,6 +138,7 @@ export class ApiService{
   const count=await db.query('SELECT count(*)::int AS n FROM snapshots WHERE workspace_id=$1 AND bid_id=$2',[workspaceId,snapshot.bidId]);
   if(count.rows[0].n>=MAX_SNAPSHOTS_PER_BID)throw new ApiError(413,'SNAPSHOT_LIMIT','This bid has reached its 20 source-snapshot limit');
   await db.query('INSERT INTO snapshots(id,workspace_id,bid_id,data,created_at) VALUES($1,$2,$3,$4,$5)',[snapshot.id,workspaceId,snapshot.bidId,JSON.stringify(snapshot),now]);
+  await this.assertStorageBudget(db,workspaceId);
  }
  async history(db:Db,workspaceId:string,bidId:string){
   const [s,a,r,o]=await Promise.all([
@@ -146,15 +163,25 @@ export class ApiService{
    const b=BidSchema.parse(r.rows[0].data),ws=await db.query('SELECT data FROM workspaces WHERE id=$1',[actor.workspaceId]);const w=WorkspaceDataSchema.parse(ws.rows[0].data),h=await this.history(db,actor.workspaceId,bidId),now=this.now();
    if(historicId){const a=h.approvals.find(x=>x.id===historicId);if(!a)throw new ApiError(404,'NOT_FOUND','Approval unavailable');return {mode:'approved',requestedMode,historical:true,hash:a.manifestHash,manifest:a.manifest,artifacts:a.artifacts,approvalId:a.id,readiness:evaluateReadiness(w,b,h.snapshots,now),reasons:['Historical internal approval; this does not establish current readiness or external submission'],generatedAt:now};}
    const artifacts=buildArtifacts(w,b,h.snapshots),digest=await digestArtifacts(artifacts),readiness=evaluateReadiness(w,b,h.snapshots,now),a=h.approvals.find(x=>x.id===b.approvalId),reasons=[...readiness.blockers];
-   if(!a)reasons.push('No internal approval is recorded');else{if(a.manifestHash!==digest.hash)reasons.push('Packet content changed after approval');if(Date.parse(a.expiresAt)<=Date.parse(now))reasons.push('Internal approval expired');}
-   const approved=requestedMode==='approved'&&readiness.ready&&!!a&&a.manifestHash===digest.hash&&Date.parse(a.expiresAt)>Date.parse(now)&&!b.synthetic&&!w.synthetic;
+   if(!a)reasons.push('No internal approval is recorded');else{if(a.manifestHash!==digest.hash)reasons.push('Packet content changed after approval');if(instantMs(a.expiresAt)<=instantMs(now))reasons.push('Internal approval expired');}
+   const validApproval=await currentApproval(w,b,h.snapshots,h.approvals,now);
+   const approved=requestedMode==='approved'&&!!validApproval;
    return {mode:approved?'approved':'draft',requestedMode,hash:digest.hash,manifest:digest.manifest,artifacts,readiness,approvalId:approved?a!.id:undefined,reasons:approved?[]:reasons,generatedAt:now,canonicalVersion:'v1',algorithm:'SHA-256'};
   });
   if(action==='keys')return this.authorized(req,false,async(db,actor)=>{requireRole(actor,['owner']);return {keys:(await this.envelope(db,actor)).keys};});
-  if(action==='extract')return this.authorized(req,false,async(db,actor)=>{
-   requireRole(actor,['owner','editor','reviewer']);const data=parse(ExtractRequest,input),h=await this.history(db,actor.workspaceId,data.bidId),snapshot=h.snapshots.find(s=>s.id===data.snapshotId);
-   if(!snapshot)throw new ApiError(404,'NOT_FOUND','Source snapshot unavailable');return this.extract(snapshot);
-  });
+  if(action==='extract'){
+   const snapshot=await this.authorized(req,true,async(db,actor)=>{
+    requireRole(actor,['owner','editor','reviewer']);const data=parse(ExtractRequest,input),h=await this.history(db,actor.workspaceId,data.bidId),source=h.snapshots.find(s=>s.id===data.snapshotId);
+    if(!source)throw new ApiError(404,'NOT_FOUND','Source snapshot unavailable');
+    if(this.env.ANTHROPIC_API_KEY&&this.env.ANTHROPIC_MODEL){
+     const window=new Date(this.now());window.setUTCMinutes(0,0,0);
+     const r=await db.query('INSERT INTO request_buckets(bucket,window_start,count) VALUES($1,$2,1) ON CONFLICT(bucket,window_start) DO UPDATE SET count=request_buckets.count+1 RETURNING count',['extract:'+actor.workspaceId,window.toISOString()]);
+     if(r.rows[0].count>10)throw new ApiError(429,'EXTRACT_LIMIT','Optional model extraction is limited to10requests per workspace per hour');
+    }
+    await appendAudit(db,actor,'extract.requested',{snapshotId:source.id,configured:!!(this.env.ANTHROPIC_API_KEY&&this.env.ANTHROPIC_MODEL)},data.bidId,this.now());
+    return source;
+   });return this.extract(snapshot);
+  }
   return this.authorized(req,true,async(db,actor,row)=>{
    const now=this.now(),workspace=WorkspaceDataSchema.parse(row!.data);
    if(action==='workspace'){
@@ -178,11 +205,13 @@ export class ApiService{
     requireRole(actor,['owner','editor','reviewer']);const data=parse(BidRequest,input);const current=await db.query('SELECT data,revision FROM bids WHERE workspace_id=$1 AND id=$2 FOR UPDATE',[actor.workspaceId,data.bidId]);
     if(!current.rowCount)throw new ApiError(404,'NOT_FOUND','Bid unavailable');cas(data.expectedRevision,current.rows[0].revision);
     const bid=BidSchema.parse(current.rows[0].data),h=await this.history(db,actor.workspaceId,data.bidId);
-    const ctx:CommandContext={now,actorId:actor.id,role:actor.role,workspaceRevision:row!.revision,bidRevision:current.rows[0].revision,approvals:h.approvals,submissions:h.submissions,outcomes:h.outcomes,idFactory:randomUUID};
+    const lastApproval=h.approvals.at(-1)?.approvedAt??'1970-01-01T00:00:00Z';
+    const editors=workspace.settings.separationOfDuties?await db.query("SELECT DISTINCT actor_id FROM audit WHERE workspace_id=$1 AND at>=$3 AND ((bid_id=$2 AND action IN('bid.created','bid.details','bid.source','bid.requirement','bid.deleteRequirement','bid.reviewRequirements','bid.reviewItems','bid.estimate','bid.narrative','bid.task','bid.deleteTask','bid.addendum','bid.ackAddendum','bid.decision')) OR action IN('workspace.profile','workspace.document','workspace.deleteDocument'))",[actor.workspaceId,data.bidId,lastApproval]):{rows:[]};
+    const ctx:CommandContext={now,actorId:actor.id,role:actor.role,workspaceRevision:row!.revision,bidRevision:current.rows[0].revision,approvals:h.approvals,submissions:h.submissions,outcomes:h.outcomes,idFactory:randomUUID,editorIdsSinceApproval:editors.rows.map(r=>r.actor_id)};
     let mutation:Awaited<ReturnType<typeof applyBidCommand>>;try{mutation=await applyBidCommand(workspace,bid,h.snapshots,data.command,ctx);}catch(e){domainError(e);}
     if(mutation!.snapshot)await this.insertSnapshot(db,actor.workspaceId,mutation!.snapshot,now);
     if(mutation!.approvalRecord){
-     const a=mutation!.approvalRecord,existing=h.approvals.find(x=>x.manifestHash===a.manifestHash&&Date.parse(x.expiresAt)>Date.parse(now));
+     const a=mutation!.approvalRecord,existing=h.approvals.find(x=>x.manifestHash===a.manifestHash&&instantMs(x.expiresAt)>instantMs(now));
      if(existing)mutation!.bid.approvalId=existing.id;
      else{
       if(h.approvals.length>=MAX_APPROVALS_PER_BID)throw new ApiError(413,'APPROVAL_LIMIT','This bid has reached its 10 immutable approvals limit');byteLimit(a,1900000,'Frozen approval');
@@ -207,7 +236,7 @@ export class ApiService{
     await db.query('UPDATE workspaces SET expires_at=$1 WHERE id=$2',[now,actor.workspaceId]);await db.query('UPDATE capabilities SET revoked_at=$1 WHERE workspace_id=$2 AND revoked_at IS NULL',[now,actor.workspaceId]);
     return {deleted:true,purge:'Owner maintenance job permanently removes expired workspace records; all keys are revoked now'};
    }else throw new ApiError(404,'UNKNOWN_ACTION','Unknown API action');
-   return this.envelope(db,actor);
+   await this.assertStorageBudget(db,actor.workspaceId);return this.envelope(db,actor);
   });
  }
  async extract(snapshot:Snapshot){
@@ -240,7 +269,7 @@ export class ApiService{
   }catch(e){
    let err=e instanceof ApiError?e:null;
    if(!err&&e instanceof z.ZodError){const issue=e.issues[0];err=new ApiError(400,'VALIDATION',issue?.message??'Invalid data',issue?.path.join('.'));}
-   if(!err){const code=(e as {code?:string})?.code;if(code==='23505')err=new ApiError(409,'REVISION_CONFLICT','A concurrent change conflicts with this request; reload');else err=new ApiError(503,'SERVICE_UNAVAILABLE','Cloud service is temporarily unavailable');}
+   if(!err){const code=(e as {code?:string})?.code;if(code==='23505')err=new ApiError(409,'REVISION_CONFLICT','A concurrent change conflicts with this request; reload');else if(code==='23514')err=new ApiError(413,'SIZE_LIMIT','The record exceeds a database size or shape limit');else if(code==='22P05'||code==='22021')err=new ApiError(400,'INVALID_TEXT','Text contains characters unsupported by workspace storage');else err=new ApiError(503,'SERVICE_UNAVAILABLE','Cloud service is temporarily unavailable');}
    res.statusCode=err.status;res.end(JSON.stringify({error:err.message,code:err.code,...(err.field?{field:err.field}:{}),requestId}));
   }
  }

@@ -1,0 +1,164 @@
+# Claude API/database/source review
+
+Actual Claude Code invocation, session 66ac9075-fde5-4d8d-b995-42f8d74a3394, tools disabled, no session persistence; complete backend/schema/test source plus shared domain supplied from branch b9d80622eb5392d59e6ccb01df47091ac526e1fc. Review occurred before migration-string fix8e279241.
+
+## Actual review
+
+# CivicBid API/DB/source adapter review
+
+**Verdict: not ready to release.** Two blockers stop the release outright. Three high-severity issues need fixing first or explicit acceptance. The core authorization and immutability design is sound:
+
+- Workspace `FOR UPDATE` serializes all writes.
+- The capability is rechecked after the lock.
+- Composite FKs enforce tenancy.
+- Audit rows are written inside the same transaction as the change.
+- The app has no DELETE or TRUNCATE on immutable tables.
+- The definer function runs cascades as the owner.
+
+The problems are in migration mechanics, what CI actually proves, and source correctness.
+
+---
+
+## Blockers
+
+**B1. `scripts/migrate.ts` does not parse as supplied.**
+- The verifier line is `const verifier='SCRAM-SHA-256` followed by a raw newline. That is an unterminated string literal.
+- After it come three duplicated, interleaved copies of the try/finally tail. This looks like something ate the `$` separators in a heredoc or `$'…'` write.
+- Intended: `'SCRAM-SHA-256$'+iterations+':'+salt.toString('base64')+'$'+storedKey+':'+serverKey`.
+- The verifier math is correct once reassembled: PBKDF2-SHA256 → `ClientKey`/`ServerKey` HMACs → `StoredKey = SHA256(ClientKey)`, base64 encoded.
+- **Fix:** rewrite the file by hand. Add a CI step that runs `tsc --noEmit` on `scripts/`. Then log in as `civicbid_app` with the plaintext to prove the verifier works.
+- The bare `catch {}` also hides the failure reason. Print `e.code` (SQLSTATE) only, which keeps database details out of the log.
+
+**B2. CI almost certainly doesn't test the owner model you deploy with.**
+- The integration suite hardcodes `SET ROLE civicbid_owner` (`tests/api.integration.test.ts`, "denies UPDATE…"). If the role doesn't exist, Postgres returns `42704`, not `42501`. So either CI happens to name the owner that, or the test fails.
+- If `MIGRATION_DATABASE_URL` in CI is the `postgres` superuser of a service container, none of the non-superuser CREATEROLE paths run. That includes:
+  - PG16 ADMIN-option rules
+  - `createrole_self_grant`
+  - public-schema ownership, where `REVOKE/GRANT … ON SCHEMA public` only warns on failure
+  - the ALTER in H1 below
+- **Fix:** in CI, as superuser, create `civicbid_owner LOGIN CREATEROLE NOSUPERUSER NOCREATEDB`. Make it the database owner. Run `migrate.ts` as that role, then run the suite with `APP_DATABASE_URL` built from `RUNTIME_DATABASE_PASSWORD`. That also proves SCRAM end to end.
+- Derive the owner name in the test from `pg_get_userbyid(relowner)` instead of hardcoding it.
+
+---
+
+## High
+
+**H1. `001_initial.sql`: `ALTER ROLE civicbid_app NOINHERIT NOCREATEDB NOCREATEROLE` may fail under a non-superuser owner.**
+- On PG16+, AlterRole rejects *any* CREATEDB clause, including `NOCREATEDB`, from a role without CREATEDB. It does the same for REPLICATION and BYPASSRLS.
+- `CREATE ROLE … NOCREATEDB` is checked by value, so the CREATE is fine. The ALTER is redundant on a fresh role.
+- The DO-block assertion already rejects unsafe attributes.
+- **Fix:** drop the ALTER and keep the assertion. If the role already exists with bad attributes, fail loudly; don't try to repair it.
+
+**H2. `server/sources.ts` `mapLA`/`utcDate` treats LA `closedate` as UTC and sets `deadlineTimezoneVerified:true`.**
+- Socrata floating timestamps carry no zone by definition. If RAMP's values are Pacific local time, every LA lead shows a deadline 7–8 hours off and labeled "verified."
+- That is the worst failure mode for a deadline tool. The test `resolves documented LA UTC` locks the assumption in.
+- **Fix:** unless the column metadata (`/api/views/hf3r-utnq.json` → column `description` or `dataTypeName`) explicitly documents UTC, treat LA the same as SF: keep `deadlineOriginalText`, set `deadlineAtUtc:''` and `verified:false`.
+- If it is documented, assert that metadata at fetch time so a schema change flips `verified` to false.
+
+**H3. `CONFIG.la/sf` fetches `$order=rampid` / `event_id` ascending with `$limit=500`.**
+- On a historical dataset larger than 500 rows, this returns the *oldest* 500, which are mostly closed. Users see a "truncated" feed that's missing every current opportunity.
+- **Fix:** filter to open records (`$where=stagename='…'` or `closedate > now`) and order by `closedate DESC` or `bidpost DESC`. Add a test asserting the URL contains the filter and order.
+
+---
+
+## Medium
+
+**M1. `ApiService.act('extract')` makes a 25-second Anthropic call inside `authorized()`, holding a pooled connection and an open transaction.**
+- With pool `max:3`, three concurrent extracts stall every other request on that instance. Extraction also has no rate limit, so any editor key can run up model spend.
+- **Fix:** authorize and load the snapshot in the transaction, release the connection, then call the model. Add a per-workspace `request_buckets` throttle.
+
+**M2. U+0000 in any text field surfaces as 503.**
+- `text()` and `normalizeSource` allow NUL. `JSON.stringify` then produces `\u0000`, which jsonb rejects with `22P05`. `handle()` maps that to 503 "temporarily unavailable."
+- **Fix:** reject `\u0000` in `text()` (400).
+- Also map `23514` (CHECK) and `22P05` to 413/400. Today a jsonb `::text` size overrun or bad input reports as an outage.
+
+**M3. Deletion is soft until something calls `purge_expired_workspaces()`.**
+- The `delete` response promises that the maintenance job "permanently removes" the data. But `scripts/purge.ts` isn't wired to any scheduler in the supplied code, and there's no cron route.
+- **Fix:** confirm a scheduled GitHub Action or Vercel cron runs it with `APP_DATABASE_URL`. If none exists, add one or change the copy.
+
+**M4. `envelope()` is the de facto quota, and its error is misleading.**
+- Every write ends by building the full envelope, which includes the text of every snapshot across up to 50 bids. Once a workspace nears 3MB, *unrelated* writes fail with "Workspace response exceeds…" and roll back. That includes key-create, renames, and narrative edits.
+- **Fix:** enforce an explicit workspace byte quota at snapshot insert, using `sum(octet_length(data::text))` under the lock, with a clear message. Better still, drop snapshot `text` from the envelope and serve it per bid.
+
+**M5. `health()` runs a full active probe on every unauthenticated request.**
+- Each call does BEGIN, a DDL attempt, and ROLLBACK. Anyone can use it to keep the 3-connection pool busy.
+- **Fix:** cache the result per instance for about 60 seconds.
+
+---
+
+## Low
+
+- **`body()` on Vercel:** the `req.body` getter throws on malformed JSON, and a string body runs through `JSON.parse` without a catch. Both reach 503. Wrap both and return 400 `INVALID_JSON`.
+- **`domainError` regex fallback:** a bug-induced `TypeError` mentioning "role" becomes a 403 that echoes the internal message. Map untagged errors to a generic 500.
+- **Grants:** `GRANT UPDATE ON workspaces,bids,capabilities` is table-wide. Use column grants instead:
+  - `capabilities(revoked_at)`
+  - `bids(data, revision, updated_at)`
+  - `workspaces(data, revision, updated_at, expires_at)`
+
+  This keeps a confused code path from rewriting `role`, `key_hash`, or `workspace_id`.
+- **Residual risk to document:** because the runtime can write `expires_at`, "cannot touch active data" really means "active as defined by a column the runtime can write." That's acceptable because the app is the only tenant-wide principal, but it should be stated.
+- **`purge_expired_workspaces`:**
+  - `SET search_path=pg_catalog,public` leaves `pg_temp` implicitly first for relation lookup. All relations are schema-qualified, so this isn't exploitable today. Use `pg_catalog, public, pg_temp` as defense in depth.
+  - `removed` increments even when the guarded DELETE affects 0 rows.
+- **`packet` with `approvalId`** returns `mode:'approved'` for expired or stale historic approvals. Return `mode:'historical'` so a client can't mistake it for current approval.
+- **`extract` parsing:** the model's JSON is parsed raw, so fenced output always falls back to deterministic suggestions. Strip code fences first; the fallback labeling is correct either way.
+
+---
+
+## Test gaps
+
+1. **Owner model:** covered by B2. Running as a non-superuser owner with real SCRAM login is the single most important missing test.
+2. **The immutable trigger guard itself is never exercised.** All 15 "denies UPDATE/DELETE/TRUNCATE" cases hit ACL `42501` first. Add two cases:
+   - In the owner session, grant a throwaway role UPDATE on `snapshots` and `SET ROLE` to it. Confirm the guard behaves as designed.
+   - Assert the triggers exist via `pg_trigger` for all 5 tables × 2 triggers.
+3. **Narrow purge exception:**
+   - Assert the app's `DELETE FROM workspaces` and `DELETE FROM bids` fail with `42501`.
+   - Assert a tombstone row is written.
+   - Assert the purge function has no other overloads (`pg_proc` where `proname='purge_expired_workspaces'` returns exactly 1 row).
+   - Assert `EXECUTE` is revoked from PUBLIC, using `has_function_privilege('public', …)`.
+4. **No concurrent bid CAS race.** Fire two `bid` commands at the same `expectedRevision` and expect exactly one 200 and one 409. Do the same for two `recordReceipt` with an identical `supersedesId`.
+5. **Probe negative path:** nothing shows `health` returns 503 when restricted is false. Inject a fake `Db` whose `CREATE TABLE` succeeds.
+6. **Throttle flakiness:**
+   - The suite runs about 9 creates against the shared `'shared'` bucket before the override.
+   - On a persistent remote DB, a second CI run in the same hour hits the 10/hour limit.
+   - An hour rollover mid-suite desynchronizes the injected bucket.
+   - Use an ephemeral database, or inject `now` into the service.
+7. **Sources:**
+   - No test covers a body that exceeds 2MB while streaming without a Content-Length header (only the advertised case is tested).
+   - No test covers invalid UTF-8.
+   - No test checks that a redirect is rejected.
+   - No test checks that a persistent-cache hit skips the fetch.
+   - No test asserts the filter and order in the request URL (H3).
+8. **Sample copy:** sticky-synthetic is covered. Also assert that `recordReceipt` and `recordOutcome` on a copied sample return 403.
+
+---
+
+## Fix order
+
+1. B1: fix the syntax and verify a real SCRAM login.
+2. B2 and H1: run CI as a non-superuser CREATEROLE owner and drop the ALTER.
+3. H2 and H3: LA timezone handling and source query ordering.
+4. M1 and M2: move extraction out of the transaction and reject NUL.
+5. M3–M5 and the test gaps.
+
+Re-review once B1/B2 CI is green. The rest of the authorization, CAS, and atomic-audit logic needs no structural change.
+
+## Disposition after review
+
+- B1 fixed: full migration rewritten with literal SCRAM separators. Runtime password sent only to local Node PBKDF2/HMAC; PostgreSQL receives SCRAM verifier. Migration failure emits only SQLSTATE. Optional production-only owner rotation flag generates and discards a new credential after all checks, so the one-time owner DSN becomes invalid.
+- B2 adopted: parent CI prepares a non-superuser CREATEROLE database owner and runs migration twice; tests derive owner name rather than assume it. Runtime login proves SCRAM.
+- H1 adopted: redundant ALTER attributes removed; an existing unsafe role fails assertions rather than being repaired.
+- H2 adopted with evidence correction: official LA metadata describes both closedate and bidpost as UTC. Adapter now asserts this metadata on every fresh upstream fetch; absent/changed descriptions leave parsed timestamps blank and timezone unverified. Human deadline verification is always a separate gate. SF remains unverified.
+- H3 adopted: fixed queries filter current open/amended statuses and order newest publication first with stable ID tie-breaks; explicit500-row coverage.
+- M1 adopted: load/authorize/throttle extraction in a short transaction, release DB connection before model call;10 model requests per workspace/hour. No-key deterministic suggestions remain labelled.
+- M2 adopted: domain rejects NUL; adapter maps storage encoding errors400 and database size checks413.
+- M3 parent cloud workflow schedules scripts/purge.ts with runtime DSN only. Endpoint immediately revokes all keys and marks expired; narrow no-argument owner definer deletes expired rows. No owner credential remains in recurring workflow.
+- M4 explicit2.7MB working-data/source-history storage quota under workspace lock,20 snapshots/bid,50 bids/workspace,10 approvals/bid. Read envelope remains below3MB; frozen artifact bytes retained in database and fetched on demand, not repeated on each read.
+- M5 health caches safe result60seconds, failed result5seconds and coalesces concurrent probes. Direct tests still execute the two active probes.
+- Untagged implementation errors now generic500; domain typed errors preserved; malformed body getter/string returns400. UPDATE grants narrowed to specific mutable columns. Purge uses schema-qualified names and search_path pg_catalog,public,pg_temp; count increments only after actual DELETE.
+- Historical packet retains mode approved plus historical:true and prominent historical disclaimer so current UI packet type remains stable. It never claims current readiness; UI labels it historical. Expired current packet returns draft.
+- Test additions: negative active-probe HTTP503/cache, catalog trigger count plus temporary ACL grant proving actual runtime trigger rejection, denied owner/session authorization and parent row deletes, tombstone/public EXECUTE/overload checks, concurrent bid CAS and receipt correction races, streaming cap/UTF8/redirect/cache/source-query fixtures, deterministic injected test clock and isolated throttle resets.
+
+## Verification status
+
+Remote integrated CI and focused Claude re-review pending at this commit. No local project source/dependency/build files were created.
