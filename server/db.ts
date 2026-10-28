@@ -22,6 +22,10 @@ export async function lockWorkspace(db:Db,actor:Actor){
  return result.rows[0] as {id:string;data:unknown;revision:number;expires_at:string};
 }
 export async function appendAudit(db:Db,actor:Actor,action:string,details:unknown,bidId?:string,at=new Date().toISOString()){
+ if(action!=='key.revoked'&&action!=='workspace.deletionRequested'){
+  const size=await db.query('SELECT count(*)::int AS n FROM audit WHERE workspace_id=$1',[actor.workspaceId]);
+  if(size.rows[0].n>=10000)throw new ApiError(413,'AUDIT_LIMIT','This workspace reached10000immutable activity records. Use a new workspace; revocation and deletion remain available.');
+ }
  await db.query('INSERT INTO audit(id,workspace_id,bid_id,actor_id,action,details,at) VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6)',[actor.workspaceId,bidId??null,actor.id,action,JSON.stringify(details),at]);
 }
 export async function probeRuntime(db:Db):Promise<{restricted:boolean;attempted:number}>{
@@ -32,6 +36,8 @@ export async function probeRuntime(db:Db):Promise<{restricted:boolean;attempted:
   const r=role.rows[0];restricted=!!r&&r.session_user==='civicbid_app'&&r.current_user==='civicbid_app'&&!r.rolsuper&&!r.rolcreaterole&&!r.rolcreatedb&&!r.rolinherit&&!r.rolbypassrls;
   const owner=await db.query("SELECT pg_has_role(current_user,pg_get_userbyid(relowner),'MEMBER') AS member FROM pg_class WHERE oid='public.workspaces'::regclass");
   if(owner.rows[0]?.member)restricted=false;
+  const memberships=await db.query("SELECT count(*)::int AS n FROM pg_auth_members WHERE member=current_user::regrole");
+  if(memberships.rows[0]?.n!==0)restricted=false;
   for(const sql of ["DELETE FROM audit WHERE false","CREATE TABLE public.civicbid_runtime_probe_ddl(id integer)"]){
    await db.query('SAVEPOINT runtime_probe');attempted++;
    try{await db.query(sql);restricted=false;}catch(e){if((e as {code?:string}).code!=='42501')restricted=false;}

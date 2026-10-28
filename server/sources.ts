@@ -18,7 +18,7 @@ export function utcDate(v:unknown):string|null{const x=string(v,100);if(!x)retur
 export function mapLA(raw:Record<string,unknown>,utcDocumented=false):Lead|null{
  const id=string(raw.rampid,100),title=string(raw.title),sourceUrl=safeHttps(object(raw.url).url);
  if(!id||!title||!sourceUrl)return null;
- return {id:'la-ramp:'+id,provider:'la',title,agency:string(raw.department),county:'Los Angeles',status:string(raw.stagename,100),category:string(raw.category,200),procurementType:string(raw.type,100),sourceUrl,publishedAt:utcDocumented?(utcDate(raw.bidpost)??''):'',sourceUpdatedAt:'',deadlineAtUtc:utcDocumented?(utcDate(raw.closedate)??''):'',deadlineOriginalText:string(raw.closedate,100),deadlineTimezoneVerified:utcDocumented,raw};
+ return {id:'la-ramp:'+id,provider:'la',title,agency:string(raw.department),county:'Los Angeles',status:string(raw.stagename,100),category:string(raw.category,200),procurementType:string(raw.type,100),sourceUrl,publishedAt:utcDocumented?(utcDate(raw.bidpost)??''):'',sourceUpdatedAt:'',deadlineAtUtc:utcDocumented?(utcDate(raw.closedate)??''):'',deadlineOriginalText:string(raw.closedate,100),deadlineTimezoneVerified:utcDocumented&&!!utcDate(raw.closedate),raw};
 }
 export function mapSF(raw:Record<string,unknown>):Lead|null{
  const id=string(raw.event_id,100),title=string(raw.title),sourceUrl=safeHttps(object(raw.sfcitypartner_link).url);
@@ -46,7 +46,9 @@ export async function loadProvider(id:'la'|'sf',fetcher:typeof fetch=fetch,cache
   const persistent=await cache?.get(id).catch(()=>null);if(persistent){memory.set(id,{expires:Date.now()+900000,value:persistent});return persistent;}
   const c=CONFIG[id],now=new Date().toISOString();
   try{
-   const [rows,meta]=await Promise.all([fetchJsonBounded(c.url,fetcher),fetchJsonBounded(c.meta,fetcher)]);
+   const [rowResult,metaResult]=await Promise.allSettled([fetchJsonBounded(c.url,fetcher),fetchJsonBounded(c.meta,fetcher)]);
+   if(rowResult.status==='rejected')throw rowResult.reason;
+   const rows=rowResult.value,meta=metaResult.status==='fulfilled'?metaResult.value:{};
    if(!Array.isArray(rows)||rows.length>500)throw new Error('Official source schema or row limit changed');
    const columns=Array.isArray(object(meta).columns)?object(meta).columns as unknown[]:[];
    const utcDocumented=['closedate','bidpost'].every(field=>columns.some(c=>{const value=object(c);return value.fieldName===field&&/(^|[^a-z])UTC([^a-z]|$)|coordinated universal time/i.test(string(value.description,5000));}));

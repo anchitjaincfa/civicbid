@@ -74,10 +74,15 @@ export class ApiService{
    ...(actor.role==='owner'?{keys:keys.rows.map(r=>({id:r.id,label:r.label,role:r.role,createdAt:new Date(r.created_at).toISOString(),...(r.revoked_at?{revokedAt:new Date(r.revoked_at).toISOString()}:{} )}))}:{})
   };byteLimit(value,MAX_ENVELOPE,'Workspace response (3MB including snapshots)');return value;
  }
- async authorized<T>(req:Request,write:boolean,fn:(db:Db,actor:Actor,workspace?:{id:string;data:unknown;revision:number;expires_at:string})=>Promise<T>):Promise<T>{
+ async authorized<T>(req:Request,write:boolean,fn:(db:Db,actor:Actor,workspace?:{id:string;data:unknown;revision:number;expires_at:string})=>Promise<T>,rateLimited=true):Promise<T>{
   const db=await this.connection();try{
    await db.query(write?'BEGIN':'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
    const actor=await authenticate(db,token(req));const workspace=write?await lockWorkspace(db,actor):undefined;
+   if(write&&rateLimited){
+    const window=new Date(this.now());window.setUTCMinutes(0,0,0);
+    const rate=await db.query('INSERT INTO request_buckets(bucket,window_start,count) VALUES($1,$2,1) ON CONFLICT(bucket,window_start) DO UPDATE SET count=request_buckets.count+1 RETURNING count',['write:'+actor.workspaceId,window.toISOString()]);
+    if(rate.rows[0].count>300)throw new ApiError(429,'WRITE_LIMIT','This workspace reached300writes per hour. Revocation and deletion remain available.');
+   }
    const result=await fn(db,actor,workspace);await db.query('COMMIT');return result;
   }catch(e){await db.query('ROLLBACK').catch(()=>{});throw e;}finally{db.release();}
  }
@@ -98,7 +103,8 @@ export class ApiService{
    +coalesce((SELECT sum(octet_length(data::text)) FROM snapshots WHERE workspace_id=$1),0)
    +coalesce((SELECT sum(octet_length((data-'artifacts')::text)) FROM approval_records WHERE workspace_id=$1),0)
    +coalesce((SELECT sum(octet_length(data::text)) FROM submission_events WHERE workspace_id=$1),0)
-   +coalesce((SELECT sum(octet_length(data::text)) FROM outcome_events WHERE workspace_id=$1),0) AS bytes`,[workspaceId]);
+   +coalesce((SELECT sum(octet_length(data::text)) FROM outcome_events WHERE workspace_id=$1),0) AS bytes,coalesce((SELECT sum(octet_length((data->'artifacts')::text)) FROM approval_records WHERE workspace_id=$1),0) AS frozen`,[workspaceId]);
+  if(Number(result.rows[0].frozen)>8000000)throw new ApiError(413,'FROZEN_STORAGE_LIMIT','This workspace reached its8MB immutable packet storage limit. Use another workspace; historical approvals remain retained.');
   if(Number(result.rows[0].bytes)>MAX_WORKING_STORAGE)throw new ApiError(413,'WORKSPACE_QUOTA','This workspace reached its 2.7MB working-data and source-history quota. Reduce editable text or use another workspace; immutable history is retained.');
  }
  async throttle(db:Db,req:Request,now:string){
@@ -118,6 +124,9 @@ export class ApiService{
   const actor:Actor={id:keyId,workspaceId:id,role:'owner',keyHash:hashKey(key)};
   const db=await this.connection();try{
    await db.query('BEGIN');await this.throttle(db,req,now);
+   await db.query('SELECT public.purge_expired_workspaces()');
+   const total=await db.query('SELECT count(*)::int AS n FROM workspaces');
+   if(total.rows[0].n>=20)throw new ApiError(429,'WORKSPACE_CAP','This evaluation deployment is limited to20cloud workspaces. Delete an unused workspace or try again after expired data is cleaned up.');
    let workspace:WorkspaceData=emptyWorkspace(data.name);let sampleBids:Bid[]=[];let sampleSnapshots:Snapshot[]=[];
    if(data.copyExample){
     const example=exampleWorkspace(now);workspace={...example.workspace,name:data.name,synthetic:true};const bidIds=new Map(example.bids.map(b=>[b.id,randomUUID()]));const snapshotIds=new Map(example.snapshots.map(s=>[s.id,randomUUID()]));
@@ -142,7 +151,7 @@ export class ApiService{
  }
  async history(db:Db,workspaceId:string,bidId:string){
   const [s,a,r,o]=[
-   await db.query('SELECT data FROM snapshots WHERE workspace_id=$1 AND bid_id=$2',[workspaceId,bidId]),
+   await db.query('SELECT data FROM snapshots WHERE workspace_id=$1 AND bid_id=$2 ORDER BY created_at,id',[workspaceId,bidId]),
    await db.query('SELECT data FROM approval_records WHERE workspace_id=$1 AND bid_id=$2 ORDER BY created_at,id',[workspaceId,bidId]),
    await db.query('SELECT data FROM submission_events WHERE workspace_id=$1 AND bid_id=$2 ORDER BY created_at,id',[workspaceId,bidId]),
    await db.query('SELECT data FROM outcome_events WHERE workspace_id=$1 AND bid_id=$2 ORDER BY created_at,id',[workspaceId,bidId])
@@ -166,14 +175,14 @@ export class ApiService{
    if(!a)reasons.push('No internal approval is recorded');else{if(a.manifestHash!==digest.hash)reasons.push('Packet content changed after approval');if(instantMs(a.expiresAt)<=instantMs(now))reasons.push('Internal approval expired');}
    const validApproval=await currentApproval(w,b,h.snapshots,h.approvals,now);
    const approved=requestedMode==='approved'&&!!validApproval;
-   return {mode:approved?'approved':'draft',requestedMode,hash:digest.hash,manifest:digest.manifest,artifacts,readiness,approvalId:approved?a!.id:undefined,reasons:approved?[]:reasons,generatedAt:now,canonicalVersion:'v1',algorithm:'SHA-256'};
+   return {mode:approved?'approved':'draft',requestedMode,hash:digest.hash,manifest:digest.manifest,artifacts,readiness,approvalId:approved?validApproval!.id:undefined,reasons:approved?[]:reasons,generatedAt:now,canonicalVersion:'v1',algorithm:'SHA-256'};
   });
   if(action==='keys')return this.authorized(req,false,async(db,actor)=>{requireRole(actor,['owner']);return {keys:(await this.envelope(db,actor)).keys};});
   if(action==='extract'){
    const snapshot=await this.authorized(req,true,async(db,actor)=>{
     requireRole(actor,['owner','editor','reviewer']);const data=parse(ExtractRequest,input),h=await this.history(db,actor.workspaceId,data.bidId),source=h.snapshots.find(s=>s.id===data.snapshotId);
     if(!source)throw new ApiError(404,'NOT_FOUND','Source snapshot unavailable');
-    if(this.env.ANTHROPIC_API_KEY&&this.env.ANTHROPIC_MODEL){
+    {
      const window=new Date(this.now());window.setUTCMinutes(0,0,0);
      const r=await db.query('INSERT INTO request_buckets(bucket,window_start,count) VALUES($1,$2,1) ON CONFLICT(bucket,window_start) DO UPDATE SET count=request_buckets.count+1 RETURNING count',['extract:'+actor.workspaceId,window.toISOString()]);
      if(r.rows[0].count>10)throw new ApiError(429,'EXTRACT_LIMIT','Optional model extraction is limited to10requests per workspace per hour');
@@ -211,7 +220,7 @@ export class ApiService{
     let mutation:Awaited<ReturnType<typeof applyBidCommand>>;try{mutation=await applyBidCommand(workspace,bid,h.snapshots,data.command,ctx);}catch(e){domainError(e);}
     if(mutation!.snapshot)await this.insertSnapshot(db,actor.workspaceId,mutation!.snapshot,now);
     if(mutation!.approvalRecord){
-     const a=mutation!.approvalRecord,existing=h.approvals.find(x=>x.manifestHash===a.manifestHash&&instantMs(x.expiresAt)>instantMs(now));
+     const a=mutation!.approvalRecord,existing=h.approvals.find(x=>x.manifestHash===a.manifestHash&&x.actorId===actor.id&&instantMs(x.expiresAt)>instantMs(now));
      if(existing)mutation!.bid.approvalId=existing.id;
      else{
       if(h.approvals.length>=MAX_APPROVALS_PER_BID)throw new ApiError(413,'APPROVAL_LIMIT','This bid has reached its 10 immutable approvals limit');byteLimit(a,1900000,'Frozen approval');
@@ -224,7 +233,7 @@ export class ApiService{
     await db.query("UPDATE workspaces SET updated_at=$1,expires_at=$1::timestamptz+interval '90 days' WHERE id=$2",[now,actor.workspaceId]);
     await appendAudit(db,actor,'bid.'+data.command.type,{revision:current.rows[0].revision+1,...(mutation!.approvalRecord?{manifestHash:mutation!.approvalRecord.manifestHash}:{} )},data.bidId,now);
    }else if(action==='key-create'){
-    requireRole(actor,['owner']);const data=parse(KeyCreateRequest,input),count=await db.query('SELECT count(*)::int AS n FROM capabilities WHERE workspace_id=$1 AND revoked_at IS NULL',[actor.workspaceId]);if(count.rows[0].n>=30)throw new ApiError(413,'KEY_LIMIT','Maximum 30 active access keys');
+    requireRole(actor,['owner']);const data=parse(KeyCreateRequest,input),count=await db.query('SELECT count(*)::int AS total,count(*) FILTER(WHERE revoked_at IS NULL)::int AS active FROM capabilities WHERE workspace_id=$1',[actor.workspaceId]);if(count.rows[0].active>=30||count.rows[0].total>=200)throw new ApiError(413,'KEY_LIMIT','Maximum30active and200total access keys per workspace');
     const key=randomBytes(32).toString('base64url'),id=randomUUID();await db.query('INSERT INTO capabilities(id,workspace_id,key_hash,role,label,created_at) VALUES($1,$2,$3,$4,$5,$6)',[id,actor.workspaceId,hashKey(key),data.role,data.label,now]);
     await appendAudit(db,actor,'key.created',{id,role:data.role,label:data.label},undefined,now);return {...await this.envelope(db,actor),key};
    }else if(action==='key-revoke'){
@@ -237,7 +246,7 @@ export class ApiService{
     return {deleted:true,purge:'Owner maintenance job permanently removes expired workspace records; all keys are revoked now'};
    }else throw new ApiError(404,'UNKNOWN_ACTION','Unknown API action');
    await this.assertStorageBudget(db,actor.workspaceId);return this.envelope(db,actor);
-  });
+  },!['key-revoke','delete'].includes(action));
  }
  async extract(snapshot:Snapshot){
   const fallback=()=>({mode:'deterministic',snapshotId:snapshot.id,requirements:proposeRequirements(snapshot),warning:'Deterministic suggestions need human confirmation; no AI extraction claim'});

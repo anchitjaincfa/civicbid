@@ -48,3 +48,9 @@ describe('source transport and metadata safety',()=>{
   const u=new URL(urls.find(x=>x.includes('/resource/'))!);expect(u.searchParams.get('$where')).toContain("lower(stagename)");expect(u.searchParams.get('$order')).toBe('bidpost DESC,rampid');expect(u.searchParams.get('$limit')).toBe('500');
  });
 });
+
+it('degrades metadata failure to unverified deadlines while keeping official notices',async()=>{
+ clearSourceCacheForTests();
+ const p=await loadProvider('la',async(url)=>{if(String(url).includes('/api/views'))throw new Error('metadata unavailable');return new Response(JSON.stringify([{rampid:'1',title:'Valve work',closedate:'2026-10-29T21:00:00',url:{url:'https://www.rampla.org/a'}}]),{headers:{'Content-Type':'application/json'}});});
+ expect(p.error).toBeUndefined();expect(p.leads).toHaveLength(1);expect(p.leads[0].deadlineTimezoneVerified).toBe(false);expect(p.leads[0].deadlineAtUtc).toBe('');
+});

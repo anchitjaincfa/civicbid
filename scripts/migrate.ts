@@ -16,22 +16,29 @@ const client=new pg.Client({connectionString:dsn});
 try{
  await client.connect();
  await client.query("SELECT pg_advisory_lock(hashtext('civicbid-migrations'))");
- await client.query('CREATE TABLE IF NOT EXISTS civicbid_schema_migrations(version text PRIMARY KEY,applied_at timestamptz NOT NULL DEFAULT now())');
+ await client.query('CREATE TABLE IF NOT EXISTS civicbid_schema_migrations(version text PRIMARY KEY,checksum text,applied_at timestamptz NOT NULL DEFAULT now())');
+ await client.query('ALTER TABLE civicbid_schema_migrations ADD COLUMN IF NOT EXISTS checksum text');
  for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(x=>/^\d+.*\.sql$/.test(x)).sort()){
-  if((await client.query('SELECT 1 FROM civicbid_schema_migrations WHERE version=$1',[name])).rowCount)continue;
+  const contents=await readFile(new URL('../migrations/'+name,import.meta.url),'utf8'),checksum=createHash('sha256').update(contents).digest('hex');
+  const applied=await client.query('SELECT checksum FROM civicbid_schema_migrations WHERE version=$1',[name]);
+  if(applied.rowCount){if(applied.rows[0].checksum!==checksum){console.error(JSON.stringify({migrationChecksumMismatch:true,version:name}));throw new Error('Applied migration changed; add a forward migration');}continue;}
   await client.query('BEGIN');
   try{
-   await client.query(await readFile(new URL('../migrations/'+name,import.meta.url),'utf8'));
-   await client.query('INSERT INTO civicbid_schema_migrations(version) VALUES($1)',[name]);
+   await client.query(contents);
+   await client.query('INSERT INTO civicbid_schema_migrations(version,checksum) VALUES($1,$2)',[name,checksum]);
    await client.query('COMMIT');
   }catch(e){await client.query('ROLLBACK');throw e;}
   console.log('Applied',name);
  }
- const verifier=scramVerifier(password);
- const sql=await client.query("SELECT format('ALTER ROLE civicbid_app LOGIN PASSWORD %L',$1::text) AS sql",[verifier]);
- await client.query(sql.rows[0].sql);
- const unsafe=await client.query("SELECT pg_has_role('civicbid_app',current_user,'MEMBER') AS member,(SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls OR rolinherit FROM pg_roles WHERE rolname='civicbid_app') AS unsafe");
- if(unsafe.rows[0].member||unsafe.rows[0].unsafe)throw new Error('runtime role isolation assertion failed');
+ await client.query('BEGIN');
+ try{
+  const unsafe=await client.query("SELECT pg_has_role('civicbid_app',current_user,'MEMBER') AS member,(SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls OR rolinherit FROM pg_roles WHERE rolname='civicbid_app') AS unsafe,(SELECT count(*) FROM pg_auth_members WHERE member='civicbid_app'::regrole) AS memberships");
+  if(unsafe.rows[0].member||unsafe.rows[0].unsafe||Number(unsafe.rows[0].memberships)!==0)throw new Error('runtime role isolation assertion failed');
+  const verifier=scramVerifier(password);
+  const sql=await client.query("SELECT format('ALTER ROLE civicbid_app LOGIN PASSWORD %L',$1::text) AS sql",[verifier]);
+  await client.query(sql.rows[0].sql);
+  await client.query('COMMIT');
+ }catch(e){await client.query('ROLLBACK');throw e;}
  const rotate=process.env.ROTATE_MIGRATION_OWNER_ON_SUCCESS==='1';
  if(rotate){
   const rotatedVerifier=scramVerifier(randomBytes(32).toString('base64url'));
