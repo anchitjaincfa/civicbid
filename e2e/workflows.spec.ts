@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import {canonicalJson,resolveDeadline} from '../shared/domain.js';
 import type {WorkspaceEnvelope,Artifact,ManifestEntry} from '../shared/model.js';
 async function nav(page:Page,name:string){
+ await expect(page.getByRole('button',{name:'New bid',exact:true})).toBeVisible();
  const visible=page.getByRole('button',{name,exact:true}).filter({visible:true});
  if(!await visible.count())await page.getByRole('button',{name:'Open navigation'}).click();
  await page.getByRole('button',{name,exact:true}).filter({visible:true}).first().click();
@@ -47,7 +48,7 @@ test('sample desk navigation is responsive and accessible',async({page},info)=>{
 });
 test('sample cited requirements, exact estimate and browser-produced packet',async({page},info)=>{
  await page.goto('/');await addUiBid(page,'CI sample packet');
- await page.getByRole('tab',{name:'Requirements',exact:false}).click();
+ await page.getByRole('navigation',{name:'Bid workspace sections'}).getByRole('button',{name:'Requirements',exact:false}).click();
  await page.getByRole('button',{name:'Suggest requirements',exact:true}).click();
  await page.getByRole('button',{name:'Review suggestion 1',exact:true}).click();
  const d=page.getByRole('dialog');
@@ -57,14 +58,14 @@ test('sample cited requirements, exact estimate and browser-produced packet',asy
  await d.getByRole('button',{name:'Save requirement',exact:true}).click();
  await expect(d).toBeHidden();
  await page.getByRole('button',{name:'Confirm requirements reviewed',exact:true}).click();
- await page.getByRole('tab',{name:'Estimate',exact:true}).click();
+ await page.getByRole('navigation',{name:'Bid workspace sections'}).getByRole('button',{name:'Estimate',exact:true}).click();
  await page.getByLabel('Import estimate CSV',{exact:true}).setInputFiles({name:'estimate.csv',mimeType:'text/csv',buffer:Buffer.from('description,category,quantity,unitCost\nPipe,material,2,50\n')});
  await page.getByLabel('Overhead %',{exact:true}).fill('0');
  await page.getByLabel('Contingency %',{exact:true}).fill('0');
  await page.getByLabel('Target gross margin %',{exact:true}).fill('20');
  await page.getByRole('button',{name:'Save estimate',exact:true}).click();
  await expect(page.getByText('$125.00',{exact:true}).first()).toBeVisible();
- await page.getByRole('tab',{name:'Package',exact:true}).click();
+ await page.getByRole('navigation',{name:'Bid workspace sections'}).getByRole('button',{name:'Package',exact:true}).click();
  await expect(page.getByRole('button',{name:'Approve exact packet',exact:true})).toBeDisabled();
  const pending=page.waitForEvent('download');await page.getByRole('button',{name:'Download packet',exact:true}).first().click();
  const packet=JSON.parse(await downloadText(await pending));verifyPacket(packet);
@@ -107,7 +108,7 @@ test('cloud workspace survives reload, freezes an approval and records receipt/o
  for(const command of commands){b=envelope!.bids[0];await change('bid',{bidId:b.id,expectedRevision:b.revision,command});}
  await page.reload();await nav(page,'Pipeline');
  await page.getByRole('button',{name:'CI cloud bid',exact:true}).first().click();
- await page.getByRole('tab',{name:'Package',exact:true}).click();
+ await page.getByRole('navigation',{name:'Bid workspace sections'}).getByRole('button',{name:'Package',exact:true}).click();
  await expect(page.getByRole('button',{name:'Approve exact packet',exact:true})).toBeEnabled();
  await page.getByRole('button',{name:'Approve exact packet',exact:true}).click();
  await page.getByRole('button',{name:'I reviewed and approve',exact:true}).click();
@@ -115,15 +116,15 @@ test('cloud workspace survives reload, freezes an approval and records receipt/o
  envelope=await read();expect(envelope.approvalRecords).toHaveLength(1);
  const dl2=page.waitForEvent('download');await page.getByRole('button',{name:'Download packet',exact:true}).first().click();
  const approved=JSON.parse(await downloadText(await dl2));expect(approved.mode).toBe('approved');verifyPacket(approved);
- await page.getByRole('tab',{name:'Source',exact:true}).click();
+ await page.getByRole('navigation',{name:'Bid workspace sections'}).getByRole('button',{name:'Source',exact:true}).click();
  await page.getByRole('button',{name:'Add addendum',exact:true}).click();d=page.getByRole('dialog');
  await d.getByLabel('Addendum number',{exact:true}).fill('1');await d.getByLabel('Addendum title',{exact:true}).fill('CI correction');
  await d.getByRole('button',{name:'Save addendum',exact:true}).click();await expect(d).toBeHidden();
- await page.getByRole('tab',{name:'Package',exact:true}).click();
+ await page.getByRole('navigation',{name:'Bid workspace sections'}).getByRole('button',{name:'Package',exact:true}).click();
  await expect(page.getByRole('button',{name:'Approve exact packet',exact:true})).toBeDisabled();
  const frozen=page.waitForEvent('download');await page.getByRole('button',{name:'Download frozen approval',exact:true}).first().click();
  const historical=JSON.parse(await downloadText(await frozen));verifyPacket(historical);expect(historical.hash).toBe(approved.hash);
- await page.getByRole('tab',{name:'Outcome',exact:true}).click();
+ await page.getByRole('navigation',{name:'Bid workspace sections'}).getByRole('button',{name:'Outcome',exact:true}).click();
  await page.getByRole('button',{name:'Record reported receipt',exact:true}).click();d=page.getByRole('dialog');
  await d.getByLabel('Confirmation / receipt number',{exact:true}).fill('CI-UNVERIFIED-RECEIPT');
  await d.getByRole('button',{name:'Save reported receipt',exact:true}).click();await expect(d).toBeHidden();
@@ -144,6 +145,6 @@ test('official discovery metadata has truthful timezone and error states',async(
  await page.getByRole('button',{name:'Save lead',exact:true}).click();
  const d=page.getByRole('dialog');await expect(d.getByLabel('I verified this deadline and timezone against the agency notice.')).not.toBeChecked();
  await d.getByRole('button',{name:'Save bid',exact:true}).click();
- await page.getByRole('tab',{name:'Package',exact:true}).click();
+ await page.getByRole('navigation',{name:'Bid workspace sections'}).getByRole('button',{name:'Package',exact:true}).click();
  await expect(page.getByRole('button',{name:'Approve exact packet',exact:true})).toBeDisabled();
 });
