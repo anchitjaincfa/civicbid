@@ -105,3 +105,92 @@ Rejected with evidence: mandatory DIR/insurance solely from work type or wage ap
 ## Verification
 
 Tests are committed in tests/domain.test.ts and executed only in GitHub Actions. Parent owns cloud evidence and final integrated release verification. A focused second Claude review checks the applied fixes and preserves disagreements above.
+
+
+## Focused review 2 — actual response
+
+# CivicBid DOMAIN re-review
+
+**Verdict:** The six original blockers are resolved. Two remaining issues are still material (1 and 2). Two more are fail-open or crash paths worth fixing in the same pass (3 and 4). The rejections are accepted: no DIR or insurance gating by `workType`, and zero-amount `won` stays allowed.
+
+## Remaining material issues
+
+**1. `ctx.now` is stored without canonicalization in records that never pass through a schema.**
+`nowNumber(ctx.now)` validates the value but discards the canonical form. The raw string is then written to several places:
+
+- `approvedAt` and `actorId` on `ApprovalRecord`
+- `loggedAt` on `SubmissionEvent` and `OutcomeEvent`
+- `observedAt` in `createBid`
+
+Bid fields are rescued by `validateBid` because the schema transforms them. `out.approvalRecord`, `out.submissionEvent` and `out.outcomeEvent` are never parsed. A comma-fraction or `+05:30` `now` therefore persists in non-canonical form. Comparisons still work through `instantMs`, but DB or `timestamptz` storage and audit equality may not.
+
+`exampleWorkspace(now)` has the same gap: it never parses `now`, and its bids skip `BidSchema`.
+
+Fix:
+```ts
+const nowIso=InstantSchema.parse(ctx.now), now=instantMs(nowIso);
+```
+- Use `nowIso` everywhere `ctx.now` is currently stored.
+- Parse the three `out.*` records through their schemas before returning.
+- Do the same at the top of `createBid` and `exampleWorkspace`.
+
+**2. Packet scope and readiness scope can diverge.**
+- `buildArtifacts` hashes evidence only for requirements where `applicability==='required'`.
+- `evaluateReadiness` checks evidence for every requirement that is not `unknown` or `not_applicable`.
+
+If `Requirement.applicability` has any other value (such as conditional or optional), that evidence gates readiness but is not hashed. An edit to it would then leave `currentApproval` valid.
+
+Fix: use one shared predicate in both places, e.g. `requiresEvidence(r)`, so they cannot drift. If the enum is exactly those three values, add a test that pins it.
+
+## Fail-open and crash paths
+
+**3. `approve` fails open when `ctx.approvals` is missing.**
+`approvals=(ctx.approvals??[])` skips both the duplicate-hash reuse and the 10-record cap. `handoff`, receipts and outcomes all fail closed in the same situation. Require `ctx.approvals` in `approve`, the same way revisions are required.
+
+**4. Wage-date parsing can throw inside readiness.**
+`instantMs(wage.verifiedOn+'T00:00:00Z')` throws `RangeError` if `DateSchema` is regex-only and accepts `2026-02-30`. That error propagates:
+
+- `evaluateReadiness` throws instead of returning a blocker.
+- `currentApproval` throws, so `handoff` returns 500.
+
+Fix one of two ways:
+- Validate dates with `Temporal.PlainDate.from(v,{overflow:'reject'})` in the model.
+- Wrap the freshness computation and push a blocker on failure.
+
+## Should fix (not blockers)
+
+- **`deriveStage` still trusts `bid.approvalId`.** After a profile or document edit it reports `approved` for a stale packet, and the UI is expected to call `currentApproval` to compensate. Move this into the domain: `deriveStage(bid, approvalCurrent:boolean)`, and return `preparing` when the approval ID is set but not current.
+- **`workspace.lastEditorId` is broader than any one packet.** Editing an evidence document that this bid does not map still blocks the approver on every bid. In a two-person shop where A maintains documents and B prepares bids, SoD can deadlock. This is defensible as fail-closed, but either:
+  - document it as intended, or
+  - rely only on `editorIdsSinceApproval` once the server scopes it to packet-relevant edits (profile, plus documents mapped by this bid).
+- **Contract for `editorIdsSinceApproval`.** The domain no longer records the creator (`createBid` still sets `lastEditorId:''`). For a bid that has never been approved, the server must derive editors since **creation**, including the importer. Write that rule down and test it on the server.
+- **Reused prior approval.** When `approve` reuses a prior approval, the existing record keeps the old `actorId`. Make sure the audit log records the actor who re-attached it.
+- **Receipts against a superseded approval.** These are recorded but not flagged; only expiry is flagged. Optional: add `approvalCurrentAtReceipt`, set as `approval.id===bid.approvalId`, in the same spirit as `reportedLate`. Note that this cannot be reconstructed later.
+- **Dead code.** `workspaceRevision:ctx.workspaceRevision??0` is now unreachable after the guard. Drop the `??0` so it doesn't suggest a default exists.
+
+## Verified sound in this revision
+
+- Instant comparisons all go through `instantMs`; there is no `Date.parse` left.
+- `currentApproval` checks TTL, readiness and the hash, and `handoff` is gated by it and by role.
+- Synthetic records fail through readiness.
+- Changing the deadline clears verification.
+- Settings changes are owner-only.
+- SoD fails closed with 503 when history is missing.
+- Outcomes must reference the receipt head, and a tabulation can have at most one `ours` row.
+- Evidence kind is checked.
+- License-class comparison is case-insensitive.
+- Snapshot IDs are path-safe.
+- The fixed 14:00 sample deadlines avoid the DST hour.
+- `resolveReportedTime` keeps sub-minute precision.
+
+## Tests to add
+
+1. `applyBidCommand` with `ctx.now='2026-11-01T10:00:00,5Z'`: `approvalRecord.approvedAt` and `submissionEvent.loggedAt` are canonical (`…10:00:00.5Z`).
+2. `approve` without `ctx.approvals` fails.
+3. `wage.verifiedOn='2026-02-30'` with `required:'yes'` either is rejected by the schema or produces a blocker, and does not throw.
+4. After a mapped-evidence edit, both `deriveStage(bid,false)` and `currentApproval` show the bid as not approved.
+5. Every applicability value that readiness gates also appears in `packet.json` evidence.
+
+## Final disposition of focused review
+
+Adopted canonical ctx.now before any immutable event persistence and canonical example/create timestamps. Approval requires explicit authoritative approval history; all server/test callers supply it. deriveStage now accepts approvalCurrent=false and only says approved when the consumer supplies a positive currentApproval result. Kept the exact three-value applicability enum; pinned it in a schema test, so the speculative conditional-applicability drift does not apply. DateSchema already rejected impossible dates safely, verified in tests; additional wage-date rejection test added. Owner settings and independent-review history remain fail-closed; creator actor is assigned by the server before first persistence. API review additionally identified PostgreSQL NUL input handling; shared text and source normalization now reject NUL before persistence. No blanket registration rules or invented legal-compliance claims were introduced.

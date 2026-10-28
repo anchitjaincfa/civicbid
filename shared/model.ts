@@ -3,12 +3,13 @@ import { Temporal } from '@js-temporal/polyfill';
 
 // Text offsets are UTF-16 code units. Sources normalize line endings before citation.
 export const wellFormed = (value: string) => {
+  if(value.includes('\u0000'))return false;
   for (let i=0; i<value.length; i++) { const n=value.charCodeAt(i);
     if (n>=0xd800 && n<=0xdbff) { const next=value.charCodeAt(++i); if (!(next>=0xdc00 && next<=0xdfff)) return false; }
     else if (n>=0xdc00 && n<=0xdfff) return false;
   } return true;
 };
-export const text = (max=500) => z.string().max(max).refine(wellFormed,'Text contains an unpaired Unicode surrogate');
+export const text = (max=500) => z.string().max(max).refine(wellFormed,'Text contains unsupported NUL or an unpaired Unicode surrogate');
 export const IdSchema = text(100).min(1);
 export const RoleSchema = z.enum(['owner','editor','reviewer','viewer']);
 export type Role = z.infer<typeof RoleSchema>;

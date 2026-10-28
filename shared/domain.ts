@@ -21,7 +21,7 @@ export function emptyWorkspace(name='My company'):WorkspaceData {
     settings:{sourceFreshHours:24,approvalTtlHours:24,separationOfDuties:false},lastEditorId:''};
 }
 export function normalizeSource(value:string):string {
-  if(!wellFormed(value))fail('Source contains an unpaired Unicode surrogate');
+  if(!wellFormed(value))fail('Source contains unsupported NUL or an unpaired Unicode surrogate');
   const out=value.replace(/\r\n?/g,'\n');
   if(out.length>100000)fail('Source is limited to 100,000 characters','TOO_LARGE',413);
   return out;
@@ -85,7 +85,7 @@ export function calculateEstimate(input:Estimate){
     totalCostCents:capValue(cost),bidCents:capValue(price),profitCents:capValue(price-cost),lineTotals};
 }
 export async function createBid(raw:BidInput,now:string,id:string=crypto.randomUUID()):Promise<{bid:Bid;snapshot:Snapshot}>{
-  const input=BidInputSchema.parse(raw);nowNumber(now);
+  const input=BidInputSchema.parse(raw);now=InstantSchema.parse(now);nowNumber(now);
   const source=normalizeSource(input.sourceText);
   const snapshot:Snapshot={id:crypto.randomUUID(),bidId:id,text:source,url:input.sourceUrl,observedAt:now,sha256:await sha256(source),kind:input.sourceKind};
   const {sourceText:_text,sourceUrl:_url,sourceKind:_kind,synthetic,...details}=input;
@@ -202,13 +202,13 @@ export function evaluateReadiness(workspace:WorkspaceData,bid:Bid,snapshots:Snap
   warnings.push('Readiness is an internal evidence check, not agency eligibility verification.');
   return {ready:blockers.length===0,blockers:[...new Set(blockers)],warnings:[...new Set(warnings)]};
 }
-export function deriveStage(bid:Bid):'saved'|'preparing'|'approved'|'handed_off'|'submitted'|'won'|'lost'|'no_bid'{
+export function deriveStage(bid:Bid,approvalCurrent=false):'saved'|'preparing'|'approved'|'handed_off'|'submitted'|'won'|'lost'|'no_bid'{
   if(bid.outcomeStatus==='won')return 'won';
   if(bid.outcomeStatus==='lost'||bid.outcomeStatus==='withdrawn')return 'lost';
   if(bid.receiptHeadId)return 'submitted';
   if(bid.handoffAt)return 'handed_off';
   if(bid.decision==='no_bid')return 'no_bid';
-  if(bid.approvalId)return 'approved';
+  if(bid.approvalId&&approvalCurrent)return 'approved';
   return bid.decision==='bid'||bid.requirements.length>0||bid.estimate.lines.length>0?'preparing':'saved';
 }
 export function matchLead(profile:Profile,lead:Lead){
@@ -281,7 +281,7 @@ export async function currentApproval(workspace:WorkspaceData,bid:Bid,snapshots:
   return digest.hash===approval.manifestHash?approval:null;
 }
 export async function applyBidCommand(workspace:WorkspaceData,input:Bid,snapshots:Snapshot[],raw:BidCommand,ctx:CommandContext):Promise<BidMutation>{
-  ensureEdit(ctx.role);const now=nowNumber(ctx.now);const command=BidCommandSchema.parse(raw),bid=clone(input),out:BidMutation={bid};
+  ensureEdit(ctx.role);ctx={...ctx,now:InstantSchema.parse(ctx.now)};const now=nowNumber(ctx.now);const command=BidCommandSchema.parse(raw),bid=clone(input),out:BidMutation={bid};
   const approvals=(ctx.approvals??[]).filter(a=>a.bidId===bid.id),submissions=(ctx.submissions??[]).filter(a=>a.bidId===bid.id),outcomes=(ctx.outcomes??[]).filter(a=>a.bidId===bid.id);
   let changesPacket=true;
   switch(command.type){
@@ -322,6 +322,7 @@ export async function applyBidCommand(workspace:WorkspaceData,input:Bid,snapshot
     case 'decision':bid.decision=command.decision;bid.decisionReason=command.reason;if(command.decision==='no_bid'&&!command.reason.trim())fail('Give a no-bid reason');break;
     case 'approve':{
       changesPacket=false;
+      if(!ctx.approvals)fail('Authoritative approval history is required','UNAVAILABLE',503);
       if(ctx.role!=='owner'&&ctx.role!=='reviewer')fail('An owner or reviewer must approve the packet','FORBIDDEN',403);
       const readiness=evaluateReadiness(workspace,bid,snapshots,ctx.now);
       if(!readiness.ready)fail(readiness.blockers.join(' '),'NOT_READY',403);
@@ -337,7 +338,7 @@ export async function applyBidCommand(workspace:WorkspaceData,input:Bid,snapshot
       const record:ApprovalRecord={id:newId(ctx),bidId:bid.id,manifestHash:digest.hash,manifest:digest.manifest,artifacts,
         canonicalVersion:'v1',algorithm:'SHA-256',actorId:ctx.actorId,approvedAt:ctx.now,
         expiresAt:new Date(Math.min(now+workspace.settings.approvalTtlHours*3600000,instantMs(bid.dueAtUtc))).toISOString(),
-        workspaceRevision:ctx.workspaceRevision??0,bidRevision:ctx.bidRevision??0,
+        workspaceRevision:ctx.workspaceRevision,bidRevision:ctx.bidRevision,
         snapshotIds:[...new Set([bid.sourceSnapshotId,...bid.requirements.map(r=>r.snapshotId)])].sort(),dueAtUtc:bid.dueAtUtc,deadlineVerified:bid.deadlineVerified};
       if(new TextEncoder().encode(JSON.stringify(record)).length>1000000)fail('Frozen approval exceeds 1MB','TOO_LARGE',413);
       out.approvalRecord=record;bid.approvalId=record.id;break;
@@ -381,6 +382,7 @@ export async function applyBidCommand(workspace:WorkspaceData,input:Bid,snapshot
   out.bid=validateBid(bid);return out;
 }
 export function exampleWorkspace(now=new Date().toISOString()):{workspace:WorkspaceData;bids:Bid[];snapshots:Snapshot[]}{
+  now=InstantSchema.parse(now);
   const workspace=emptyWorkspace('Harbor Plumbing · sample');workspace.synthetic=true;
   const future=(days:number)=>new Date(instantMs(now)+days*86400000).toISOString();
   workspace.profile={...workspace.profile,companyName:'Harbor Plumbing (sample)',contactName:'Alex Rivera (sample)',counties:['Los Angeles','San Francisco'],
