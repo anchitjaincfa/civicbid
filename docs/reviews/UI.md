@@ -138,3 +138,5 @@ The following journeys are all present and coherent within the declared limits, 
 ## Verification boundary
 
 No local build or test was run. Parent owns merged-tree cloud TypeScript/build, browser desktop/mobile and production verification. This review is evidence of review and fixes, not a claim those checks passed.
+
+Additional accessibility/integration refinements: text contrast on white and muted panels raised; mobile navigation has hidden/offscreen semantics, Escape/close controls; current approval is recomputed for each bid using the shared validator every 30 seconds and after envelope changes, so stage labels do not trust stale approval IDs. New precision helpers and historic packet endpoint match final domain/API contracts.
