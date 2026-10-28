@@ -362,3 +362,136 @@ Session 675e3903-f9af-4b3a-9269-252f4c95d6cd:
 ### Final disposition
 
 No remaining Claude backend blockers. The cap-race finding was explicitly withdrawn after full-context inspection. Ordinary writes already serialize via workspace FOR UPDATE, so audit caps are checked under the same lock. Deletion immediately expires the workspace and revokes every key, making that escape action terminal. Rejected transactions deliberately roll back quota counters. Missing/array-valued trusted IP headers deliberately share the fail-closed bucket. Final remote tests remain required before release; reviewer comments are code review, not execution evidence.
+
+
+## Neon provider compatibility correction
+
+Actual production migration [40741647922](https://github.com/anchitjaincfa/civicbid/actions/runs/40741647922) verified an empty ledger, applied001 and recorded its checksum, then failed at runtime password provisioning with SQLSTATE XX000. The password transaction rolled back. The temporary owner secret was immediately removed. No deployment was made at this point.
+
+Primary provider documentation: [Neon role management](https://neon.com/docs/manage/roles#manage-roles-with-sql), [official documentation source](https://github.com/neondatabase/website/blob/main/content/docs/manage/roles.md). It explicitly says, “Hashed passwords are not supported.” The earlier generic SCRAM-only policy was therefore incompatible with Neon. This documented provider exception uses raw password values only over certificate-verified TLS; ordinary PostgreSQL retains client-side SCRAM verifiers. SQL is safely formatted with bound values, and application logs contain neither statement nor password. Raw ALTER ROLE text can be visible to privileged database/server telemetry; that provider-required residual is accepted and documented in operations. Runtime roles are still created through SQL, preserving minimal privileges rather than inheriting provider-console administrator memberships.
+
+### First actual focused Claude review
+
+Session f6a9a131-71cc-4f08-aa13-ba7005c93e89, exact first provider patch b5fe5fdf5d28c34ccbd2668710f789376c6549d6:
+
+# Verdict: **APPROVE WITH MANDATORY CORRECTIONS**
+
+The provider correction is right. Neon officially rejects hashed passwords, so sending the raw value over verified TLS is the only compliant path. The rest holds up:
+
+- `format('%I'/'%L')` quoting is correct for the printable-ASCII domain.
+- The runtime password sits inside BEGIN/ROLLBACK.
+- Owner rotation runs only after commit.
+- Error output withholds everything except SQLSTATE.
+- The live test's "old password rejected" assertion also catches a CI `trust` pg_hba false-pass.
+
+There is one real TLS/host-binding bug and one test-safety bug.
+
+## Mandatory corrections
+
+**M1. The classified hostname is not bound to the actual TLS peer.**
+
+There are two separate pg behaviours here:
+
+- **The explicit `ssl` object is dead config.** `pg` builds its parameters as `Object.assign({}, config, parse(connectionString))`, so parsed URL values win. `sslmode=verify-full` makes `pg-connection-string` emit `ssl: {}`, which replaces your `{rejectUnauthorized:true, servername}`.
+  - Verification still happens by default: Node's default is `rejectUnauthorized: true`, and pg sets `servername` to the host it actually connects to.
+  - But your `servername` pin never applies, and the unit test asserts on `plan.config`, not on what pg will use.
+- **Query parameters override the hostname.** `pg-connection-string` copies every query parameter into the config and only uses the URL hostname `if (!config.host)`.
+  - So `postgresql://u:p@ep-x.us-east-1.aws.neon.tech/db?host=attacker.example` is classified as `neon`.
+  - The client then connects to `attacker.example`. A valid public certificate for that name yields `authorized=true`, and the raw owner-chosen password is sent there.
+  - `?port=`, `?user=`, `?password=` and a percent-encoded hostname (pg calls `decodeURIComponent`, your check does not) also diverge.
+  - The threat requires DSN tampering, but the stated design claim is "hostname spoofing rejected," and it isn't.
+
+Fix (do all three; the third alone closes the hole):
+
+1. For Neon, stop passing `connectionString`. Build `{host, port, user, password, database, ssl:{rejectUnauthorized:true, servername:host}}` from the parsed URL.
+2. Reject (don't silently drop) any query parameter outside a tiny allowlist. `ssl*` and `uselibpqcompat` can still be stripped. Reject `host`, `hostaddr`, `port`, `user`, `password`, `dbname`, and `options` unless you truly need it. Also reject any `%` in the hostname.
+3. In `assertProviderTransport`, also require `tls.checkServerIdentity(expectedHostname, stream.getPeerCertificate()) === undefined`, passing the classified hostname. This makes the certificate prove the name you classified on, regardless of how pg resolved its host.
+
+Add these tests:
+- `?host=evil.example`, `?port=`, and a `%2e`/`%00` hostname must throw.
+- Assert on `new pg.Client(plan.config).connectionParameters` (or the effective `ssl`), not on the plan object.
+- Feed `assertProviderTransport` a fake stream whose certificate is for a different name; it must throw.
+
+**M2. The live test reads the production secret's name.**
+
+`describe.skipIf(!ownerDsn && !process.env.CI)` runs, and then creates and drops roles, whenever `MIGRATION_DATABASE_URL` is set. That is exactly the variable present during a production migration session or in a root shell.
+
+Fix:
+- Use a dedicated `TEST_OWNER_DATABASE_URL`.
+- Hard-fail if its host classifies as `neon` or isn't an expected CI host such as `localhost` or the service-container name.
+
+## Should-fix / verify in the gated Neon retry
+
+1. **Runtime password generation.** The same Neon docs page states a password-strength requirement (I recall roughly ≥60 bits of entropy; confirm the wording). Your `16–200 printable` regex accepts values like `aaaaaaaaaaaaaaaa`, which Neon would reject. That fails closed and rolls back, but it's a second avoidable XX000. Generate the value as `randomBytes(…).toString('base64url')`, like the owner rotation does.
+2. **Pooler endpoints.** Reject `-pooler` hostnames for migrations. A session `pg_advisory_lock` is meaningless under PgBouncer transaction pooling, and the unlock may land on a different backend.
+3. **Server-side exposure of the raw value.** "Never application-logged" is true, but the plaintext appears in the SQL text of the `ALTER ROLE` you execute. It can be captured server-side:
+   - in `pg_stat_statements` (`track_utility` is on by default), and
+   - in the server log's `STATEMENT:` line if the ALTER errors (`log_min_error_statement=error`).
+
+   You can't suppress either without superuser-only GUCs, and this is inherent to Neon's documented path. Record it as accepted residual risk. After the retry, check whether `pg_stat_statements` holds the statement and whether your role can reset it. The alternative that avoids SQL text entirely is Neon's API `reset_password`; mention it only if that residual risk is unacceptable.
+4. **Owner rotation on a console-created role.** Confirm in the retry that SQL `ALTER ROLE current_user PASSWORD` succeeds for the Neon owner role. Also confirm that console or API password reset remains available as the recovery path, since the console-displayed password becomes stale. The root's "old DSN rejected" check covers the success side.
+5. **Private API dependency.** `client.connection.stream` is a pg internal. It fails closed if its shape changes, which is acceptable. Pin the `pg` major version so a silent shape change is caught in CI rather than in production.
+
+## Not bugs (checked)
+
+- The `.neon.tech` suffix logic, bare `neon.tech`, the trailing dot and lower-casing are correct. Non-special-scheme URLs aren't auto-lowercased, and you handle that.
+- `%L` output is consistent with the session's `standard_conforming_strings`.
+- The isolation query fails closed if `civicbid_app` is missing (the `regrole` cast errors).
+- The 001 checksum path is unchanged and fail-closed.
+- If rotation fails after the runtime commit, the script exits 1 and leaves the old DSN valid, which the root's verification detects.
+
+Release remains gated on M1 and M2 landing, new remote CI passing, and the actual Neon retry.
+
+### Applied corrections
+
+Neon no longer passes a connectionString to pg. Explicit host/port/user/password/database and certificate-checking SSL options bind the classified endpoint to the effective connection. A tiny parameter allowlist rejects host/user/port/database/options overrides, encoded hostnames and pooler endpoints. The actual TLS peer must pass encrypted/authorized checks plus checkServerIdentity for the classified hostname before SQL. Provider tests use only TEST_OWNER_DATABASE_URL, require local disposable hosts and reject query rerouting; they never read the production owner variable. Both payload paths are tested using throwaway local roles and real fresh-connection authentication before/after self-rotation. No environment flag selects a production provider override.
+
+The original001 migration remains byte-for-byte unchanged (Git blob6497d2324be7af5a5ddc99eb0c2bfb65d273ffba). Its existing checksum must verify on retry; no ledger backfill or trust-on-first-use exception is introduced.
+
+### Actual focused Claude re-review
+
+Session 0c2b3a9e-d67c-4bdb-8bb2-f016706ab5ac, exact hardened patch2818f347e92df07b6f817fec4e172cd39a5ce2dc:
+
+**Verdict: APPROVE for the actual Neon retry, once the 2818f347 CI is green. There are no mandatory fixes.**
+
+**M1 (peer binding): resolved.**
+- Neon no longer takes a `connectionString`, so URI query keys cannot reach pg's parser.
+- The allowlist plus the `%` and pooler rejections close the override paths I raised.
+- `ssl:{rejectUnauthorized:true,servername}` makes Node verify the certificate during the handshake, before SCRAM.
+- `checkServerIdentity` after `connect()` is a correct second check on the same `connection.stream`.
+- The tests assert the effective `connectionParameters`. `sslmode=disable` is overridden, and the wrong-SAN case throws even with `authorized:true`.
+- Ignoring `sslmode` and `uselibpqcompat` is safe because neither can weaken the pinned config.
+
+**M2 (test variables): resolved.**
+- The integration tests read only `TEST_OWNER_DATABASE_URL`.
+- `localTestOwner` rejects remote hosts and any query string, which blocks the `?host=` reroute.
+- `skipIf(!ownerDsn&&!CI)` plus the explicit throw means CI cannot silently skip.
+- The literal `provider` argument is test-only. The production provider is still derived only from the hostname.
+
+**Provider behaviour:** this is consistent with the Neon roles doc and with what you observed. Neon rejected the SCRAM verifier with XX000, so sending the raw password through SQL is required. Server-side visibility of that statement is a documented residual. On the client side:
+- Errors are reduced to SQLSTATE.
+- `format(%L)` handles quoting, including `'` and `\` in the 16–200 printable-ASCII range.
+- Neither secret is logged or returned.
+
+**Retry path:**
+- 001 has a stored checksum from the first attempt, so it will be skipped after strict verification.
+- The runtime password is set in its own transaction after the isolation assertion.
+- Owner rotation fails closed: no `migrationComplete` line and exit code 1.
+
+**Non-blocking (fix whenever convenient):**
+1. Gate `pg_advisory_unlock` in `finally` on a `locked` flag set after the lock query succeeds. At the moment, an `assertProviderTransport` failure still sends one secret-free unlock statement. That contradicts the "no SQL before verification" wording in OPS, although it exposes nothing.
+2. Add `expect(parsed.connectionParameters.enableChannelBinding)` (or the equivalent) to the effective-parameters test, so the `channel_binding=disable` mapping is pinned.
+3. Optionally set `options: ''` explicitly so `PGOPTIONS` from the environment cannot add session settings. This is not a peer or secret risk, just hygiene.
+
+**Retry preconditions (operational, not code):**
+- 2818f347 CI is green, including both real-PostgreSQL provider branches.
+- The root has a fresh owner DSN, because the old one was removed.
+- After the run, root confirms that runtime health passes, that the old owner DSN fails authentication, and that the owner secret is deleted.
+
+If any of these fail, stop. Do not change code during the retry window.
+
+### Final disposition and evidence
+
+No mandatory reviewer fixes remain. Adopted the small lock-held flag suggestion so a transport-verification failure cannot issue even the secret-free cleanup unlock statement. Other optional hygiene suggestions do not weaken the bound hostname/certificate policy. Existing pg8.23.1 is exactly pinned. Root-generated runtime password and ephemeral owner rotation values use32random bytes. Owner rotation and old-DSN rejection remain actual production retry gates, followed by terminal owner-secret removal.
+
+First provider patch [remote verification40742673742](https://github.com/anchitjaincfa/civicbid/actions/runs/40742673742) passed67tests plus8desktop/mobile browser cases, strict checks, both non-superuser migrations, build and secret scan. Hardened final code still requires the parent's fresh exact-source CI and actual Neon retry. Code review alone is not provider execution evidence.
