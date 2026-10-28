@@ -2,7 +2,7 @@
 
 A municipal bid desk for small California plumbing contractors, built from IdeaBrowser’s **October 27, 2026** email, “The AI agent that bids on city jobs for contractors.”
 
-[Detailed plan](docs/PLAN.md) · [Four Claude planning debates](docs/reviews/PLANNING.md) · [Implementation contract](docs/CONTRACT.md) · [Operations](docs/OPERATIONS.md) · [Release evidence](docs/RELEASE.md)
+[Try CivicBid](https://civicbid-rose.vercel.app) · [Verified release](https://github.com/anchitjaincfa/civicbid/releases/tag/v0.1.0) · [Detailed plan](docs/PLAN.md) · [Four Claude planning debates](docs/reviews/PLANNING.md) · [Implementation contract](docs/CONTRACT.md) · [Operations](docs/OPERATIONS.md) · [Release evidence](docs/RELEASE.md)
 
 ## Try the workflow
 
