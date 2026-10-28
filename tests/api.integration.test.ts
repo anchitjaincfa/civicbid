@@ -1,4 +1,4 @@
-import {describe,it,expect,beforeAll,afterAll} from 'vitest';
+import {describe,it,expect,beforeAll,afterAll,beforeEach} from 'vitest';
 import pg from 'pg';
 import {createServer} from 'node:http';
 import type {AddressInfo} from 'node:net';
@@ -11,14 +11,15 @@ const ownerDsn=process.env.MIGRATION_DATABASE_URL;
 const configured=!!(dsn&&ownerDsn);
 describe.skipIf(!configured&&!process.env.CI)('PostgreSQL-backed API and authority',()=>{
  let runtime:pg.Pool,owner:pg.Pool,service:ApiService,server:ReturnType<typeof createServer>,base:string;
- const createdIds:string[]=[];
+ const createdIds:string[]=[];let testNow:string;
  beforeAll(async()=>{
   if(!configured)throw new Error('CI must configure runtime and migration DSNs; refusing to skip database tests');
   runtime=new pg.Pool({connectionString:dsn,max:6});owner=new pg.Pool({connectionString:ownerDsn,max:2});
-  service=new ApiService(runtime,{...process.env,NODE_ENV:'test',IP_HASH_SALT:'ci-only-civicbid-ip-salt'});
+  testNow=new Date().toISOString();service=new ApiService(runtime,{...process.env,NODE_ENV:'test',IP_HASH_SALT:'ci-only-civicbid-ip-salt'},()=>testNow);
   server=createServer((req,res)=>{void service.handle(req,res);});await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   base='http://127.0.0.1:'+(server.address() as AddressInfo).port;
  });
+ beforeEach(async()=>{await owner.query('DELETE FROM request_buckets');});
  afterAll(async()=>{
   for(const id of createdIds)await owner.query('DELETE FROM workspaces WHERE id=$1',[id]);
   await new Promise<void>(resolve=>server.close(()=>resolve()));await runtime.end();await owner.end();
@@ -85,7 +86,17 @@ describe.skipIf(!configured&&!process.env.CI)('PostgreSQL-backed API and authori
    }
   }expect(attempts).toBe(15);
   expect((await runtime.query('CREATE TABLE public.forbidden_test(id int)').then(()=>null,e=>e)).code).toBe('42501');
-  expect((await runtime.query('SET ROLE civicbid_owner').then(()=>null,e=>e)).code).toBe('42501');
+  const ownerName=(await owner.query("SELECT pg_get_userbyid(relowner) AS owner FROM pg_class WHERE oid='public.workspaces'::regclass")).rows[0].owner;
+  const escapedOwner='"'+String(ownerName).replace(/"/g,'""')+'"';
+  expect((await runtime.query('SET ROLE '+escapedOwner).then(()=>null,e=>e)).code).toBe('42501');
+  expect((await runtime.query('SET SESSION AUTHORIZATION '+escapedOwner).then(()=>null,e=>e)).code).toBe('42501');
+  expect((await runtime.query('DELETE FROM workspaces WHERE false').then(()=>null,e=>e)).code).toBe('42501');
+  expect((await runtime.query('DELETE FROM bids WHERE false').then(()=>null,e=>e)).code).toBe('42501');
+  const triggers=await owner.query("SELECT count(*)::int AS n FROM pg_trigger WHERE tgname IN('immutable_rows','immutable_truncate') AND tgrelid IN('snapshots'::regclass,'audit'::regclass,'approval_records'::regclass,'submission_events'::regclass,'outcome_events'::regclass)");
+  expect(triggers.rows[0].n).toBe(10);
+  await owner.query('GRANT UPDATE ON snapshots TO civicbid_app');
+  try{expect((await runtime.query('UPDATE snapshots SET data=data WHERE false').then(()=>null,e=>e)).code).toBe('42501');}
+  finally{await owner.query('REVOKE UPDATE ON snapshots FROM civicbid_app');}
  });
  it('preserves exact historic approval across edits and appends receipt/correction/outcome events',async()=>{
   let ws=await create('Reviewed bid fixture');const profile={...emptyWorkspace().profile,companyName:'Fixture plumbing',licenseNumber:'TEST-ONLY',licenseExpiresOn:new Date(Date.now()+90*86400000).toISOString().slice(0,10)};
@@ -95,12 +106,17 @@ describe.skipIf(!configured&&!process.env.CI)('PostgreSQL-backed API and authori
   for(const c of [{type:'estimate',estimate},{type:'decision',decision:'bid',reason:'Reviewed fixture'},{type:'reviewRequirements'},{type:'reviewItems',reviewed:true},{type:'checkSource'},{type:'approve'}] as BidCommand[])ws=await command(ws,bidId,c);
   const approval=ws.approvalRecords[0];expect(approval).toBeTruthy();expect(approval.artifacts).toEqual([]);expect(ws.bids[0].data.approvalId).toBe(approval.id);
   const packet=await request('packet&bidId='+bidId+'&mode=approved','GET',undefined,ws.key);expect(packet.data.mode).toBe('approved');expect((await digestArtifacts(packet.data.artifacts)).hash).toBe(approval.manifestHash);
-  ws=await command(ws,bidId,{type:'narrative',text:'Edited after approval'});expect(ws.bids[0].data.approvalId).toBe('');
+  const raceRevision=ws.bids[0].revision;
+  const edits=await Promise.all([request('bid','POST',{bidId,expectedRevision:raceRevision,command:{type:'narrative',text:'Edited after approval'}},ws.key),request('bid','POST',{bidId,expectedRevision:raceRevision,command:{type:'narrative',text:'Edited after approval'}},ws.key)]);
+  expect(edits.map(x=>x.status).sort()).toEqual([200,409]);ws={...edits.find(x=>x.status===200)!.data,key:ws.key};expect(ws.bids[0].data.approvalId).toBe('');
   const invalidated=await request('packet&bidId='+bidId+'&mode=approved','GET',undefined,ws.key);expect(invalidated.data.mode).toBe('draft');
   const historic=await request('packet&bidId='+bidId+'&approvalId='+approval.id,'GET',undefined,ws.key);expect(historic.data.historical).toBe(true);expect((await digestArtifacts(historic.data.artifacts)).hash).toBe(approval.manifestHash);
   ws=await command(ws,bidId,{type:'recordReceipt',approvalId:approval.id,receivedAt:approval.approvedAt,method:'Official portal, manual upload',confirmation:'TEST-RECEIPT',receiptUrl:'https://example.com/receipt',notes:'User-reported test',supersedesId:'',correctionReason:''});
   const first=ws.submissionEvents[0];expect(first.approvalId).toBe(approval.id);expect(first.reportedLate).toBe(false);
-  ws=await command(ws,bidId,{type:'recordReceipt',approvalId:approval.id,receivedAt:approval.approvedAt,method:'Official portal, manual upload',confirmation:'TEST-CORRECTED',receiptUrl:'https://example.com/receipt',notes:'Corrected receipt',supersedesId:first.id,correctionReason:'Corrected confirmation number'});
+  const correction:BidCommand={type:'recordReceipt',approvalId:approval.id,receivedAt:approval.approvedAt,method:'Official portal, manual upload',confirmation:'TEST-CORRECTED',receiptUrl:'https://example.com/receipt',notes:'Corrected receipt',supersedesId:first.id,correctionReason:'Corrected confirmation number'};
+  const receiptRevision=ws.bids[0].revision;
+  const corrections=await Promise.all([request('bid','POST',{bidId,expectedRevision:receiptRevision,command:correction},ws.key),request('bid','POST',{bidId,expectedRevision:receiptRevision,command:correction},ws.key)]);
+  expect(corrections.map(x=>x.status).sort()).toEqual([200,409]);ws={...corrections.find(x=>x.status===200)!.data,key:ws.key};
   expect(ws.submissionEvents).toHaveLength(2);expect(ws.submissionEvents[1].fieldDiff.confirmation).toEqual({from:'TEST-RECEIPT',to:'TEST-CORRECTED'});
   const head=ws.bids[0].data.receiptHeadId;
   ws=await command(ws,bidId,{type:'recordOutcome',submissionEventId:head,status:'won',awardCents:120000,tabulation:[{bidder:'Fixture plumbing',amountCents:120000,ours:true}],notes:'Test fixture',supersedesId:'',correctionReason:''});
@@ -125,12 +141,15 @@ describe.skipIf(!configured&&!process.env.CI)('PostgreSQL-backed API and authori
   expect((await owner.query('SELECT 1 FROM workspaces WHERE id=$1',[expired.workspaceId])).rowCount).toBe(0);
   expect((await owner.query('SELECT 1 FROM workspaces WHERE id=$1',[active.workspaceId])).rowCount).toBe(1);
   expect((await owner.query('SELECT 1 FROM audit WHERE workspace_id=$1',[expired.workspaceId])).rowCount).toBe(0);
-  const fn=await owner.query("SELECT prosecdef,proconfig FROM pg_proc WHERE oid='public.purge_expired_workspaces()'::regprocedure");expect(fn.rows[0].prosecdef).toBe(true);expect(fn.rows[0].proconfig).toContain('search_path=pg_catalog, public');
+  const fn=await owner.query("SELECT prosecdef,proconfig FROM pg_proc WHERE oid='public.purge_expired_workspaces()'::regprocedure");expect(fn.rows[0].prosecdef).toBe(true);expect(fn.rows[0].proconfig).toContain('search_path=pg_catalog, public, pg_temp');
+  const tombstone=await owner.query("SELECT 1 FROM purge_tombstones WHERE workspace_hash=encode(sha256(convert_to($1::text,'UTF8')),'hex')",[expired.workspaceId]);expect(tombstone.rowCount).toBe(1);
+  const functions=await owner.query("SELECT count(*)::int AS n FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname='purge_expired_workspaces'");expect(functions.rows[0].n).toBe(1);
+  const publicExec=await owner.query("SELECT count(*)::int AS n FROM pg_proc p,LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE p.oid='public.purge_expired_workspaces()'::regprocedure AND a.grantee=0 AND a.privilege_type='EXECUTE'");expect(publicExec.rows[0].n).toBe(0);
  });
  it('throttles the shared creation bucket and expires workspace access on delete',async()=>{
   const ws=await create('Deletion fixture');const deleted=await request('delete','POST',{confirm:'DELETE'},ws.key);expect(deleted.status).toBe(200);expect((await request('read','GET',undefined,ws.key)).status).toBe(401);
   // Fill only this test service's isolated HMAC bucket, preserving production/global configuration.
-  const {createHmac}=await import('node:crypto');const stamp=new Date(),window=new Date(stamp);window.setUTCMinutes(0,0,0);const bucket=createHmac('sha256','ci-only-civicbid-ip-salt').update(stamp.toISOString().slice(0,10)+':shared').digest('hex');
+  const {createHmac}=await import('node:crypto');const stamp=new Date(testNow),window=new Date(stamp);window.setUTCMinutes(0,0,0);const bucket=createHmac('sha256','ci-only-civicbid-ip-salt').update(stamp.toISOString().slice(0,10)+':shared').digest('hex');
   await owner.query('INSERT INTO request_buckets(bucket,window_start,count) VALUES($1,$2,10) ON CONFLICT(bucket,window_start) DO UPDATE SET count=10',[bucket,window.toISOString()]);
   expect((await request('create','POST',{name:'Over cap'})).status).toBe(429);
  });

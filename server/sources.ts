@@ -1,4 +1,4 @@
-import type { Lead, SourceResult } from '../shared/model.js';
+import { InstantSchema, type Lead, type SourceResult } from '../shared/model.js';
 export type Provider=SourceResult & {coverageLimit:number;dropped:number};
 export const SOURCE_DIRECTORY=[
  {name:'Los Angeles RAMP',city:'Los Angeles',url:'https://www.rampla.org/',mode:'manual'},
@@ -8,17 +8,17 @@ export const SOURCE_DIRECTORY=[
  {name:'West Sacramento OpenGov',city:'West Sacramento',url:'https://www.cityofwestsacramento.org/government/departments/economic-development-and-housing/bid-and-contract-opportunities',mode:'manual'}
 ] as const;
 const CONFIG={
- la:{name:'Los Angeles RAMP',url:'https://data.lacity.org/resource/hf3r-utnq.json?$limit=500&$order=rampid',meta:'https://data.lacity.org/api/views/hf3r-utnq.json'},
- sf:{name:'San Francisco open bids',url:'https://data.sf.gov/resource/eshn-8t3a.json?$limit=500&$order=event_id',meta:'https://data.sf.gov/api/views/eshn-8t3a.json'}
+ la:{name:'Los Angeles RAMP',url:'https://data.lacity.org/resource/hf3r-utnq.json?$limit=500&$where=lower(stagename)%20in(%27open%27,%27amended%27)&$order=bidpost%20DESC,rampid',meta:'https://data.lacity.org/api/views/hf3r-utnq.json'},
+ sf:{name:'San Francisco open bids',url:'https://data.sf.gov/resource/eshn-8t3a.json?$limit=500&$where=lower(status)%20in(%27open%27,%27amended%27)&$order=open_date%20DESC,event_id',meta:'https://data.sf.gov/api/views/eshn-8t3a.json'}
 } as const;
 function string(v:unknown,max=1000):string{return typeof v==='string'?v.slice(0,max):'';}
 function object(v:unknown):Record<string,unknown>{return v&&typeof v==='object'&&!Array.isArray(v)?v as Record<string,unknown>:{};}
 export function safeHttps(v:unknown):string{try{const u=new URL(string(v,2000));return u.protocol==='https:'&&!u.username&&!u.password?u.href:'';}catch{return '';}}
-export function utcDate(v:unknown):string|null{const x=string(v,100);if(!x)return null;const s=/[zZ]$|[+-]\d{2}:?\d{2}$/.test(x)?x:x+'Z';const d=new Date(s);return Number.isNaN(d.getTime())?null:d.toISOString();}
-export function mapLA(raw:Record<string,unknown>):Lead|null{
+export function utcDate(v:unknown):string|null{const x=string(v,100);if(!x)return null;const s=/[zZ]$|[+-]\d{2}:?\d{2}$/.test(x)?x:x+'Z';const parsed=InstantSchema.safeParse(s);return parsed.success?new Date(parsed.data).toISOString():null;}
+export function mapLA(raw:Record<string,unknown>,utcDocumented=false):Lead|null{
  const id=string(raw.rampid,100),title=string(raw.title),sourceUrl=safeHttps(object(raw.url).url);
  if(!id||!title||!sourceUrl)return null;
- return {id:'la-ramp:'+id,provider:'la',title,agency:string(raw.department),county:'Los Angeles',status:string(raw.stagename,100),category:string(raw.category,200),procurementType:string(raw.type,100),sourceUrl,publishedAt:utcDate(raw.bidpost)??'',sourceUpdatedAt:'',deadlineAtUtc:utcDate(raw.closedate)??'',deadlineOriginalText:string(raw.closedate,100),deadlineTimezoneVerified:true,raw};
+ return {id:'la-ramp:'+id,provider:'la',title,agency:string(raw.department),county:'Los Angeles',status:string(raw.stagename,100),category:string(raw.category,200),procurementType:string(raw.type,100),sourceUrl,publishedAt:utcDocumented?(utcDate(raw.bidpost)??''):'',sourceUpdatedAt:'',deadlineAtUtc:utcDocumented?(utcDate(raw.closedate)??''):'',deadlineOriginalText:string(raw.closedate,100),deadlineTimezoneVerified:utcDocumented,raw};
 }
 export function mapSF(raw:Record<string,unknown>):Lead|null{
  const id=string(raw.event_id,100),title=string(raw.title),sourceUrl=safeHttps(object(raw.sfcitypartner_link).url);
@@ -48,13 +48,16 @@ export async function loadProvider(id:'la'|'sf',fetcher:typeof fetch=fetch,cache
   try{
    const [rows,meta]=await Promise.all([fetchJsonBounded(c.url,fetcher),fetchJsonBounded(c.meta,fetcher)]);
    if(!Array.isArray(rows)||rows.length>500)throw new Error('Official source schema or row limit changed');
+   const columns=Array.isArray(object(meta).columns)?object(meta).columns as unknown[]:[];
+   const utcDocumented=['closedate','bidpost'].every(field=>columns.some(c=>{const value=object(c);return value.fieldName===field&&/(^|[^a-z])UTC([^a-z]|$)|coordinated universal time/i.test(string(value.description,5000));}));
    const seen=new Set<string>();const leads:Lead[]=[];let dropped=0;
-   for(const row of rows){const lead=(id==='la'?mapLA:mapSF)(object(row));if(!lead||seen.has(lead.id)){dropped++;continue;}seen.add(lead.id);leads.push(lead);}
+   for(const row of rows){const lead=id==='la'?mapLA(object(row),utcDocumented):mapSF(object(row));if(!lead||seen.has(lead.id)){dropped++;continue;}seen.add(lead.id);leads.push(lead);}
    const updated=object(meta).rowsUpdatedAt;const at=typeof updated==='number'&&Number.isFinite(updated)?new Date(updated*1000).toISOString():null;
    const value:Provider={provider:id,title:c.name,fetchedAt:now,datasetUpdatedAt:at??'',coverageLimit:500,truncated:rows.length===500,dropped,leads:leads.map(lead=>({...lead,sourceUpdatedAt:at??''}))};
    memory.set(id,{expires:Date.now()+900000,value});await cache?.set(id,value).catch(()=>{});return value;
   }catch(e){
-   const value:Provider={provider:id,title:c.name,fetchedAt:now,datasetUpdatedAt:'',coverageLimit:500,truncated:false,dropped:0,error:e instanceof Error?e.message:'Official source unavailable',leads:[]};
+   const error=e instanceof Error?e.message:'Official source unavailable';
+   const value:Provider=cached?{...cached.value,stale:true,error}:{provider:id,title:c.name,fetchedAt:now,datasetUpdatedAt:'',coverageLimit:500,truncated:false,dropped:0,error,leads:[]};
    memory.set(id,{expires:Date.now()+60000,value});return value;
   }
  })();inflight.set(id,promise);try{return await promise;}finally{inflight.delete(id);}

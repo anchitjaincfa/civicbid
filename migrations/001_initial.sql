@@ -2,7 +2,6 @@ CREATE TABLE IF NOT EXISTS civicbid_schema_migrations (version text PRIMARY KEY,
 DO $$ BEGIN
  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'civicbid_app') THEN CREATE ROLE civicbid_app NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS; END IF;
 END $$;
-ALTER ROLE civicbid_app NOINHERIT NOCREATEDB NOCREATEROLE;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO civicbid_app;
 
@@ -77,7 +76,10 @@ DO $$ DECLARE t text; BEGIN
  END LOOP;
 END $$;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM civicbid_app;
-GRANT SELECT,INSERT,UPDATE ON workspaces,bids,capabilities TO civicbid_app;
+GRANT SELECT,INSERT ON workspaces,bids,capabilities TO civicbid_app;
+GRANT UPDATE(data,revision,updated_at,expires_at) ON workspaces TO civicbid_app;
+GRANT UPDATE(data,revision,updated_at) ON bids TO civicbid_app;
+GRANT UPDATE(revoked_at) ON capabilities TO civicbid_app;
 GRANT SELECT,INSERT ON snapshots,audit,approval_records,submission_events,outcome_events TO civicbid_app;
 GRANT SELECT,INSERT,UPDATE,DELETE ON request_buckets,source_cache TO civicbid_app;
 REVOKE ALL ON FUNCTION civicbid_immutable_guard() FROM PUBLIC;
@@ -89,7 +91,7 @@ END $$;
 -- The sole runtime maintenance exception: fixed no-argument owner function.
 -- Guard is SECURITY INVOKER, so only this controlled owner context can cascade immutable rows.
 CREATE OR REPLACE FUNCTION public.purge_expired_workspaces() RETURNS integer
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
 DECLARE w record; removed integer:=0;
 BEGIN
  FOR w IN SELECT id FROM public.workspaces WHERE expires_at<=pg_catalog.now() FOR UPDATE LOOP
@@ -97,7 +99,7 @@ BEGIN
    VALUES(pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(w.id::text,'UTF8')),'hex'),pg_catalog.now())
    ON CONFLICT DO NOTHING;
   DELETE FROM public.workspaces WHERE id=w.id AND expires_at<=pg_catalog.now();
-  removed:=removed+1;
+  IF FOUND THEN removed:=removed+1; END IF;
  END LOOP;
  DELETE FROM public.request_buckets WHERE window_start<pg_catalog.now()-interval '48 hours';
  RETURN removed;
