@@ -1,0 +1,39 @@
+name: Production migration
+on:
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: Exact reviewed green main commit
+        required: true
+        type: string
+permissions:
+  contents: read
+  checks: read
+concurrency:
+  group: civicbid-production-maintenance
+  cancel-in-progress: false
+jobs:
+  migrate:
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require exact reviewed green commit
+        env:
+          EXPECTED_SHA: ${{ inputs.commit_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_SHA" = "$EXPECTED_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs" --jq '.check_runs | any(.name == "verify" and .conclusion == "success")' | grep -qx true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run migrate
+        env:
+          MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
+          RUNTIME_DATABASE_PASSWORD: ${{ secrets.RUNTIME_DATABASE_PASSWORD }}
+          ROTATE_MIGRATION_OWNER_ON_SUCCESS: '1'

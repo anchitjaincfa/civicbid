@@ -1,0 +1,101 @@
+# Claude full integration review
+
+## Actual response
+
+# CivicBid integration and release review
+
+**Verdict: NO-GO.** Run 40737426193 will likely fail, and production smoke cannot pass as written. The architecture boundaries (synthetic sticky, manual handoff, user-reported receipts, runtime role separation, definer-only purge) are implemented coherently. The blockers are specific defects.
+
+## Confirmed blockers
+
+**1. Fixture cleanup never works.** This affects `scripts/production-smoke.ts` (the `finally` block) and `e2e/workflows.spec.ts` (the cloud test's `finally`).
+- Both send `delete` with `{}`, but `DeleteRequest` requires `{confirm:'DELETE'}`.
+- The server returns 400. Smoke's `call()` asserts 200, so smoke always exits 1.
+- Each smoke run leaves two non-synthetic production workspaces live for 90 days, with an immutable approval, receipt and outcome. E2E fails the same way silently.
+- **Fix:** send `{confirm:'DELETE'}`, assert 200, then assert `read` returns 401 for each key.
+
+**2. The E2E cloud test cannot reach "Approve enabled."** This is in `e2e/workflows.spec.ts`, the `commands` array.
+- The order is `reviewItems` then `estimate`. In `applyBidCommand` case `'estimate'`, changed lines reset `itemsReviewed=false`.
+- The IFB blocker "Review agency bid items…" stays, so `toBeEnabled()` fails in both projects.
+- Smoke orders these correctly.
+- **Fix:** move `reviewItems` after `estimate`.
+
+**3. "Approve this exact packet" does not bind to what the reviewer saw.** This is in `shared/domain.ts` (`applyBidCommand` case `'approve'`), `BidCommandSchema` (`approve` has no fields), and the approve modal in `App.tsx`.
+- The server rebuilds artifacts from current state and freezes them.
+- Bid CAS covers bid edits, but workspace profile and evidence also feed `packet.json`. They can change between preview and approval without causing a conflict.
+- The UI also allows approval with no preview at all.
+- **Fix:**
+  - Add `expectedManifestHash` (and optionally `expectedWorkspaceRevision`) to `approve`.
+  - Compare it to `digest.hash` and return 409 on mismatch.
+  - In the UI, require a current preview and send `packet.hash`.
+
+**4. Frozen artifacts bypass the storage quota.** This is in `server/service.ts`, `assertStorageBudget`.
+- `(data-'artifacts')` excludes artifacts. Each approval can hold about 1 MB (domain cap), with 10 per bid and 50 bids.
+- That allows roughly 500 MB per workspace of immutable, unpurgeable-until-expiry data. One workspace can exhaust free Neon storage.
+- **Fix:** do one of the following:
+  - Count artifact bytes against a separate per-workspace immutable cap.
+  - Stop copying `sources/*.txt` into approvals. Snapshots are already immutable and hash-referenced, so the source files can be rebuilt from `snapshotIds`.
+
+**5. Stage is wrong after approval is invalidated.** This is in `deriveStage` and `applyBidCommand`.
+- `handoffAt` is never cleared or tied to an approval.
+- After any packet edit, `approvalId` clears, but the bid still shows "Handed off," ahead of the approval check.
+- **Fix:** store `handoffApprovalId`. Treat the handoff as stale, or clear it, when `changesPacket` is true, and show that state explicitly.
+
+**6. Receipt-time rejection from clock skew and DST.** This involves `ReceiptForm` (default `instantToLocalPrecise(now())`), `resolveReportedTime` (`disambiguation:'reject'`), and `recordReceipt` (`received>now` / `<approvedAt`).
+- **Clock skew:** a browser clock even slightly ahead of the server makes the default value fail as "future." A clock behind the server can land before `approvedAt` shortly after approval.
+- **DST:** any receipt in the 01:00–02:00 fall-back hour cannot be entered at all. The next one is Nov 1, four days away.
+- **Fix:**
+  - Allow a bounded skew tolerance on the server.
+  - Have the server stamp the default time, or have the client pre-fill from server time.
+  - Add an explicit earlier/later offset choice for the ambiguous hour.
+
+## Hypotheses to verify (not confirmed)
+
+- **Sample snapshot hash.** `exampleWorkspace` hardcodes `sha256:'b7436c…'`, and `insertSnapshot` rejects mismatches. If the constant is wrong, `copyExample:true` creation returns 400. No cloud test covers this path. Compute the hash at runtime.
+- **Migration ledger has no checksum.** Combined with `CREATE TABLE IF NOT EXISTS`, any previously committed version of `001` means the altered SQL silently never runs. The final workflow should assert catalog state, not just ledger rows:
+  - grants per table
+  - `immutable_rows` triggers
+  - `purge_expired_workspaces` `prosecdef` and owner
+  - constraints
+- **Pooled migration URL.** If `MIGRATION_DATABASE_URL` is a Neon `-pooler` host, the session `pg_advisory_lock` is meaningless. Assert a direct host.
+- **Pre-existing runtime role.** If `civicbid_app` was created by another role (for example, the Neon console), the CI owner may lack ADMIN, and `ALTER ROLE … LOGIN PASSWORD` fails.
+- **LA/SF dataset assumptions.** The `$where` field names and the UTC-from-column-description heuristic in `loadProvider` are unverified beyond smoke's "≥1 record from one provider."
+- **CI create throttle.** `IP_HASH_SALT` must be present in the CI `test:serve` env, or creation returns 503.
+
+## Minor confirmed issues
+
+- **Burden ignored for non-labor lines.** `burdenBps` only applies to labor in `calculateEstimate`, but the UI and CSV accept and export it for every category.
+- **Float-to-cents rounding.** `Math.round(Number(v)*100)` turns 1.005 into 100 instead of 101. Parse decimal strings instead.
+- **Edited source URL is dropped.** The edit-details form shows "Source URL," but the `details` command drops it silently.
+- **Outcome correction defaults to a superseded receipt.** `OutcomeForm` defaults to `initial.submissionEventId` and lists superseded receipts. After a receipt correction, the server always rejects these.
+- **Activity order differs.** The cloud audit arrives DESC and is reversed, so it shows oldest-first. The sample shows newest-first.
+- **Withdrawn shows as "Lost."** `deriveStage` maps `withdrawn` to `lost`.
+- **Reused approval keeps the original approver.** Re-approving a reused prior approval keeps the original `actorId`. Only the audit row shows the new approver.
+
+## Tests don't yet prove
+
+- **Separation of duties:** rejection when the approver edited; acceptance by a distinct reviewer.
+- **CAS paths:** 409s for bid revision, workspace revision, and receipt/outcome head.
+- **Correction uniqueness:** the `submission_one_correction` unique index under concurrent corrections.
+- **Approver role:** a viewer or editor cannot approve.
+- **Purge as runtime:**
+  - `civicbid_app` calling `purge_expired_workspaces()` actually cascades the immutable tables.
+  - A direct `DELETE` or `UPDATE` by runtime fails with 42501.
+- **Deadline DST rejection** and **approval reuse.**
+- **Production browser check:** smoke reports `productionVisualsVerified:false`. Playwright is hardwired to `127.0.0.1` with a webServer. Add a production project that runs the read-only and sample flows against the deployed URL.
+
+## Final workflow
+
+The final workflow file was not included, so I can't review it. It should, in order:
+
+1. Pin the reviewed green SHA.
+2. Run migration with rotation.
+3. Assert catalog state.
+4. Delete the owner secret.
+5. Deploy the exact SHA via the CLI.
+6. Run smoke with the fixed cleanup, and fail on any leftover workspace.
+7. Run the production browser pass.
+
+## Disposition
+
+Confirmed root test issues fixed: cleanup sends confirm DELETE and proves access revoked; reviewItems follows estimate. Approvals now require the manifest hash actually previewed, with409 if workspace evidence/profile changes concurrently. UI requires preview hash before confirm. Frozen approval bytes bounded by separate8MB/workspace quota. Packet-changing edits clear working handoff. For receipt clocks, do not silently rewrite or tolerate future claimed times: new reports start blank and allow an explicit ISO timestamp with offset to disambiguate DST, while the local-time path still rejects ambiguities as planned. Exact-decimal UI parsing uses BigInt half-up rather than binary float. Source URL editing is snapshot-versioned. Actual CI already proved sample snapshot hashes, runtime immutable-record denial, definer cleanup, DST rejection, roles/CAS and histories; those reviewer hypotheses are not new failures. Additional tests cover the approval preview race. Production read-only/sample browser verification will run remotely against the actual returned URL after deployment. Final exact checks and unresolved limits are recorded in RELEASE.md.

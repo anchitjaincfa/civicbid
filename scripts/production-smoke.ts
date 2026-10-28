@@ -30,9 +30,10 @@ try{
  env=await call('bid-create','POST',{expectedWorkspaceRevision:env.revision,input},key);const bidId=env.bids[0].id;
  await call('packet&bidId='+bidId,'GET',undefined,other.key,404);checks++;
  const estimate=emptyEstimate();estimate.lines=[{id:'fixture',item:'1',description:'Test item',category:'material',quantityMilli:1000,unitCents:10000,burdenBps:0}];estimate.overheadBps=0;estimate.contingencyBps=0;estimate.wage.required='no';estimate.wage.reason='Test specification only; no real public project applicability claim.';
- const commands:BidCommand[]=[{type:'estimate',estimate},{type:'decision',decision:'bid',reason:'Internal verification fixture'},{type:'reviewRequirements'},{type:'reviewItems',reviewed:true},{type:'checkSource'},{type:'approve'}];
+ const commands:BidCommand[]=[{type:'estimate',estimate},{type:'decision',decision:'bid',reason:'Internal verification fixture'},{type:'reviewRequirements'},{type:'reviewItems',reviewed:true},{type:'checkSource'}];
  async function command(c:BidCommand){const b=env.bids.find(b=>b.id===bidId)!;env=await call('bid','POST',{bidId,expectedRevision:b.revision,command:c},key);}
  for(const c of commands)await command(c);checks+=commands.length;
+ const preview=await call('packet&bidId='+bidId+'&mode=draft','GET',undefined,key);await command({type:'approve',expectedManifestHash:preview.hash});
  const packet=await call('packet&bidId='+bidId+'&mode=approved','GET',undefined,key);assert.equal(packet.mode,'approved');verify(packet);const approval=env.approvalRecords[0];assert.equal(packet.hash,approval.manifestHash);
  await command({type:'narrative',text:'An edit after internal approval'});
  const current=await call('packet&bidId='+bidId+'&mode=approved','GET',undefined,key);assert.equal(current.mode,'draft');
@@ -48,5 +49,5 @@ try{
  await call('key-revoke','POST',{id:viewer.id},key);await call('read','GET',undefined,issued.key,401);checks+=4;
  console.log(JSON.stringify({ok:true,base,checks,officialSources:sources.providers.map((p:{provider:string;leads:unknown[];error?:string})=>({provider:p.provider,records:p.leads.length,available:!p.error})),extractorConfigured:health.extractorConfigured,productionVisualsVerified:false}));
 }finally{
- for(const key of keys)try{await call('delete','POST',{},key);}catch{console.error('Disposable workspace cleanup requires expiry maintenance');process.exitCode=1;}
+ for(const key of keys)try{await call('delete','POST',{confirm:'DELETE'},key);await call('read','GET',undefined,key,401);}catch{console.error('Disposable workspace cleanup requires expiry maintenance');process.exitCode=1;}
 }
