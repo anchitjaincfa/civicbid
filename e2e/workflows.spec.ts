@@ -34,7 +34,7 @@ test('sample desk navigation is responsive and accessible',async({page},info)=>{
  const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));
  await page.goto('/');
  await expect(page.getByRole('heading',{name:'Your bid desk, in order.'})).toBeVisible();
- await expect(page.getByText('Harbor Plumbing',{exact:false}).filter({visible:true}).first()).toBeVisible();
+ await expect(page.getByText('SAMPLE',{exact:true}).filter({visible:true}).first()).toBeVisible();
  await page.screenshot({path:info.outputPath('today.png'),fullPage:true});
  const axe=await new AxeBuilder({page}).analyze();
  expect(axe.violations.filter(v=>['serious','critical'].includes(v.impact||''))).toEqual([]);
