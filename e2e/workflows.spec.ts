@@ -126,6 +126,7 @@ test('cloud workspace survives reload, freezes an approval and records receipt/o
  const historical=JSON.parse(await downloadText(await frozen));verifyPacket(historical);expect(historical.hash).toBe(approved.hash);
  await page.getByRole('navigation',{name:'Bid workspace sections'}).getByRole('button',{name:'Outcome',exact:true}).click();
  await page.getByRole('button',{name:'Record reported receipt',exact:true}).click();d=page.getByRole('dialog');
+ await d.getByLabel('Approved package actually submitted',{exact:true}).selectOption(envelope!.approvalRecords[0].id);
  await d.getByLabel('Confirmation / receipt number',{exact:true}).fill('CI-UNVERIFIED-RECEIPT');
  await d.getByLabel('Received timestamp (ISO with offset)',{exact:true}).fill(envelope!.approvalRecords[0].approvedAt);
  await d.getByRole('button',{name:'Save reported receipt',exact:true}).click();await expect(d).toBeHidden();

@@ -39,3 +39,7 @@ No global DIR/prevailing-wage/insurance rule is inferred from work type. Review 
 ## Deploy and rollback
 
 Disable automatic Git deployment. Deploy only the exact green source SHA through the authenticated Vercel deployment API, then wait for READY and run actual production API smoke. Record literal returned deployment URLs, never invent them. Roll back by promoting a prior READY deployment; use forward corrective migrations rather than dropping data. Inspect returned deployment state and actual HTTP/API behavior. A successful build alone does not prove live database access or visuals.
+
+## Evaluation resource bounds
+
+The deployment has a20-workspace global cap,300writes/hour/workspace,10extraction requests/hour/workspace (including deterministic cloud suggestions),30active/200total keys,10000audit records, and8MB frozen-artifact storage/workspace. Deletion/revocation remain available when write quota is exhausted. New workspace creation purges expired rows before checking the cap under the global creation lock. These are evaluation limits rather than a commercial service SLA.
