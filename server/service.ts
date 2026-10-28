@@ -56,15 +56,15 @@ export class ApiService{
  async connection(){if(!this.pool)throw new ApiError(503,'DATABASE_UNAVAILABLE','Cloud workspace storage is not configured; the sample desk remains available');return this.pool.connect();}
  async envelope(db:Db,actor:Actor):Promise<WorkspaceEnvelope>{
   const workspace=await db.query('SELECT data,revision FROM workspaces WHERE id=$1',[actor.workspaceId]);if(!workspace.rowCount)throw new ApiError(404,'NOT_FOUND','Workspace unavailable');
-  const queries=await Promise.all([
-   db.query('SELECT id,revision,data FROM bids WHERE workspace_id=$1 ORDER BY created_at,id',[actor.workspaceId]),
-   db.query('SELECT data FROM snapshots WHERE workspace_id=$1 ORDER BY created_at,id',[actor.workspaceId]),
-   db.query('SELECT data FROM approval_records WHERE workspace_id=$1 ORDER BY created_at,id',[actor.workspaceId]),
-   db.query('SELECT data FROM submission_events WHERE workspace_id=$1 ORDER BY created_at,id',[actor.workspaceId]),
-   db.query('SELECT data FROM outcome_events WHERE workspace_id=$1 ORDER BY created_at,id',[actor.workspaceId]),
-   db.query('SELECT id,at,actor_id,action,bid_id,details FROM audit WHERE workspace_id=$1 ORDER BY at DESC,id DESC LIMIT 200',[actor.workspaceId]),
-   actor.role==='owner'?db.query('SELECT id,label,role,created_at,revoked_at FROM capabilities WHERE workspace_id=$1 ORDER BY created_at,id',[actor.workspaceId]):Promise.resolve({rows:[]})
-  ]);
+  const queries=[
+   await db.query('SELECT id,revision,data FROM bids WHERE workspace_id=$1 ORDER BY created_at,id',[actor.workspaceId]),
+   await db.query('SELECT data FROM snapshots WHERE workspace_id=$1 ORDER BY created_at,id',[actor.workspaceId]),
+   await db.query('SELECT data FROM approval_records WHERE workspace_id=$1 ORDER BY created_at,id',[actor.workspaceId]),
+   await db.query('SELECT data FROM submission_events WHERE workspace_id=$1 ORDER BY created_at,id',[actor.workspaceId]),
+   await db.query('SELECT data FROM outcome_events WHERE workspace_id=$1 ORDER BY created_at,id',[actor.workspaceId]),
+   await db.query('SELECT id,at,actor_id,action,bid_id,details FROM audit WHERE workspace_id=$1 ORDER BY at DESC,id DESC LIMIT 200',[actor.workspaceId]),
+   actor.role==='owner'?await db.query('SELECT id,label,role,created_at,revoked_at FROM capabilities WHERE workspace_id=$1 ORDER BY created_at,id',[actor.workspaceId]):{rows:[]}
+  ];
   const [bids,snapshots,approvals,submissions,outcomes,audit,keys]=queries;
   const value:WorkspaceEnvelope={
    workspaceId:actor.workspaceId,role:actor.role,actorId:actor.id,workspace:WorkspaceDataSchema.parse(workspace.rows[0].data),revision:workspace.rows[0].revision,
@@ -141,12 +141,12 @@ export class ApiService{
   await this.assertStorageBudget(db,workspaceId);
  }
  async history(db:Db,workspaceId:string,bidId:string){
-  const [s,a,r,o]=await Promise.all([
-   db.query('SELECT data FROM snapshots WHERE workspace_id=$1 AND bid_id=$2',[workspaceId,bidId]),
-   db.query('SELECT data FROM approval_records WHERE workspace_id=$1 AND bid_id=$2 ORDER BY created_at,id',[workspaceId,bidId]),
-   db.query('SELECT data FROM submission_events WHERE workspace_id=$1 AND bid_id=$2 ORDER BY created_at,id',[workspaceId,bidId]),
-   db.query('SELECT data FROM outcome_events WHERE workspace_id=$1 AND bid_id=$2 ORDER BY created_at,id',[workspaceId,bidId])
-  ]);return {snapshots:s.rows.map(x=>x.data) as Snapshot[],approvals:a.rows.map(x=>x.data) as ApprovalRecord[],submissions:r.rows.map(x=>x.data) as SubmissionEvent[],outcomes:o.rows.map(x=>x.data) as OutcomeEvent[]};
+  const [s,a,r,o]=[
+   await db.query('SELECT data FROM snapshots WHERE workspace_id=$1 AND bid_id=$2',[workspaceId,bidId]),
+   await db.query('SELECT data FROM approval_records WHERE workspace_id=$1 AND bid_id=$2 ORDER BY created_at,id',[workspaceId,bidId]),
+   await db.query('SELECT data FROM submission_events WHERE workspace_id=$1 AND bid_id=$2 ORDER BY created_at,id',[workspaceId,bidId]),
+   await db.query('SELECT data FROM outcome_events WHERE workspace_id=$1 AND bid_id=$2 ORDER BY created_at,id',[workspaceId,bidId])
+  ];return {snapshots:s.rows.map(x=>x.data) as Snapshot[],approvals:a.rows.map(x=>x.data) as ApprovalRecord[],submissions:r.rows.map(x=>x.data) as SubmissionEvent[],outcomes:o.rows.map(x=>x.data) as OutcomeEvent[]};
  }
  async act(req:Request,action:string,input:unknown,url:URL):Promise<unknown>{
   if(action==='create')return this.create(req,input);
