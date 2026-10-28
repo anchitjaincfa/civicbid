@@ -161,6 +161,14 @@ describe.skipIf(!configured&&!process.env.CI)('PostgreSQL-backed API and authori
   expect((await request('key-revoke','POST',{id:viewerId},ws.key)).status).toBe(200);
   expect((await request('delete','POST',{confirm:'DELETE'},ws.key)).status).toBe(200);
  });
+ it('enforces the audit cap while retaining revoke and delete escape actions',async()=>{
+  const ws=await create('Audit quota fixture'),view=await request('key-create','POST',{role:'viewer',label:'Revoke at quota'},ws.key),viewerId=view.data.keys.find((k:{role:string})=>k.role==='viewer').id;
+  await owner.query("INSERT INTO audit(id,workspace_id,actor_id,action,details,at) SELECT gen_random_uuid(),$1,$2,'fixture','{}'::jsonb,now() FROM generate_series(1,10000)",[ws.workspaceId,ws.actorId]);
+  const rejected=await request('workspace','POST',{expectedRevision:ws.revision,command:{type:'rename',name:'Blocked by activity cap'}},ws.key);
+  expect(rejected.status).toBe(413);expect(rejected.data.code).toBe('AUDIT_LIMIT');
+  expect((await request('key-revoke','POST',{id:viewerId},ws.key)).status).toBe(200);
+  expect((await request('delete','POST',{confirm:'DELETE'},ws.key)).status).toBe(200);
+ });
  it('rejects new frozen packet growth beyond the workspace quota atomically',async()=>{
   let ws=await addBid(await create('Frozen quota fixture'));const bid=ws.bids[0],now=testNow;
   const {randomUUID}=await import('node:crypto');
@@ -174,7 +182,10 @@ describe.skipIf(!configured&&!process.env.CI)('PostgreSQL-backed API and authori
  it('caps total cloud workspaces before creating more stored data',async()=>{
   const {randomUUID}=await import('node:crypto'),seeded:string[]=[];const current=await owner.query('SELECT count(*)::int AS n FROM workspaces');
   try{
-   for(let i=current.rows[0].n;i<20;i++){const id=randomUUID();seeded.push(id);createdIds.push(id);await owner.query("INSERT INTO workspaces(id,data,revision,created_at,updated_at,expires_at) VALUES($1,$2,0,now(),now(),now()+interval '90 days')",[id,JSON.stringify(emptyWorkspace('Cap fixture'))]);}
+   for(let i=current.rows[0].n;i<19;i++){const id=randomUUID();seeded.push(id);createdIds.push(id);await owner.query("INSERT INTO workspaces(id,data,revision,created_at,updated_at,expires_at) VALUES($1,$2,0,now(),now(),now()+interval '90 days')",[id,JSON.stringify(emptyWorkspace('Cap fixture'))]);}
+   const raced=await Promise.all([request('create','POST',{name:'Concurrent last slot A'}),request('create','POST',{name:'Concurrent last slot B'})]);
+   expect(raced.map(r=>r.status).sort()).toEqual([201,429]);
+   const winner=raced.find(r=>r.status===201)!;seeded.push(winner.data.workspaceId);createdIds.push(winner.data.workspaceId);
    const r=await request('create','POST',{name:'Beyond deployment cap'});expect(r.status).toBe(429);expect(r.data.code).toBe('WORKSPACE_CAP');expect((await owner.query('SELECT count(*)::int AS n FROM workspaces')).rows[0].n).toBe(20);
   }finally{for(const id of seeded)await owner.query('DELETE FROM workspaces WHERE id=$1',[id]);}
  });

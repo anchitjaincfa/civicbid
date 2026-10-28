@@ -279,3 +279,86 @@ Then delete the dead secret so nobody later mistakes it for a working credential
 - Resource regression cases cover write-cap rollback and security-action escape, frozen-storage quota rollback, and global workspace cap. Full remote CI and production verification remain parent release gates.
 
 Current production expansion limits: internal preparation/approval only; user-reported unverified receipt/outcome; no portal submission adapter; metadata/text evidence rather than binary vault; optional model unavailable without configured server credentials. No local source/dependency/build files created.
+
+
+## Actual final delta debate
+
+Claude session 674177db-6458-437d-9326-2d55087002f6, actual delta c726c834→59c4bcc4, tools disabled and no persistence:
+
+# CivicBid delta review (c726c834 → 59c4bcc4)
+
+**Verdict:** One concrete blocker, one contract gap to confirm, and two small fixes. Everything else in the delta checks out.
+
+## Blocker
+
+**1. The workspace cap can be raced past 20.** `server/service.ts` create does `BEGIN → throttle → purge → count(*) → insert` under READ COMMITTED. Your summary says this runs "under global create advisory lock," but no `pg_advisory_xact_lock` appears in the diff. Two concurrent creates at count 19 can both see 19 and both commit, giving 21. This is only serialized if `throttle()` upserts one deployment-wide bucket row and holds that row lock until COMMIT. If the bucket is per-IP or per-HMAC-input, add this right after `BEGIN`:
+```sql
+SELECT pg_advisory_xact_lock(hashtext('civicbid-create'))
+```
+Also add a concurrent-create test. The current cap test is sequential, so it can't catch this.
+
+## Confirm before freeze
+
+**2. The client must send `expectedManifestHash`.** `BidCommandSchema` `approve` is strict and requires the hash, but no client or UI file is in this diff. If the frontend still sends `{type:'approve'}`, every real approval returns 400. Confirm it sends `packet(...).hash` from the preview the reviewer actually saw, not a freshly refetched one. Otherwise the 409 guarantee is empty.
+
+**3. The audit-cap bypass depends on exact action strings.** `appendAudit` exempts only `key.revoked` and `workspace.deletionRequested`. The key-revoke and delete branches aren't in the diff.
+- If either one writes a different action string, a workspace at 10,000 audit rows can no longer revoke keys or be deleted. That breaks the stated invariant.
+- `authenticate()` or other helpers could also call `appendAudit` before these branches. If so, the bypass would be defeated.
+- The new write-limit test covers only the 300/hour bypass, not the audit cap.
+
+Add one test: seed 10,000 audit rows via `owner`, then assert that an ordinary write returns 413 `AUDIT_LIMIT` while revoke and delete return 200.
+
+**4. `deriveStage` callers that omit `approvalCurrent` will mislabel bids.** `handoffAt` now requires `approvalCurrent`, which defaults to `false`. Any caller outside the diff that calls `deriveStage(bid)` without passing it will show handed-off bids as `preparing`. Examples would be list views, dashboards, or envelope stage fields. This fails in the safe direction but is a visible correctness regression. Grep for these calls before freeze.
+
+## Non-blocking, worth a line each
+
+**5. Checksum backfill.** `civicbid_schema_migrations.checksum` is nullable. Any database that already applied migrations before this change will have `NULL` there, so `NULL !== hex` throws "Applied migration changed." That fails closed and is fine for the never-migrated production database. It will break any persistent preview or dev database, though. Either recreate those databases or document that.
+
+Separately, CRLF checkouts (`core.autocrlf`) change the SHA-256. Pin `*.sql text eol=lf` in `.gitattributes`.
+
+**6. The integration file is now coupled to the 20-workspace cap.** Every `create()` in `tests/api.integration.test.ts` counts toward 20 until `afterAll`. Workspaces deleted by tests only disappear at the next create's purge. As the file grows past about 20 live fixtures, later tests will get `WORKSPACE_CAP` and fail CI.
+- Either clean up per test, or give the test service an injectable cap.
+- The cap test also depends on `createdIds` cleanup ordering. It's fine today, but it's fragile.
+
+**7. Degraded source metadata isn't surfaced.** The degrade path in `server/sources.ts` correctly fails closed: deadlines are unverified and `deadlineAtUtc` is empty. However, `p.error` is undefined and the result is cached for 15 minutes plus the persistent cache. Consider a `metadataUnavailable` warning so the UI can explain why deadlines are missing. This isn't a security issue.
+
+## Checked, no issues found
+
+- Migration role checks now run inside the same transaction as the `LOGIN PASSWORD` grant.
+- The `pg_auth_members` zero-membership check is present in both the migration and the probe.
+- `purge.ts` handles connect failures.
+- The snapshot `ORDER BY` fix is in both `history()` and `envelope`.
+- `validApproval!.id` is correct in the packet response.
+- Actor-specific dedupe is consistent between the domain and the service.
+- The frozen and working storage checks run after mutation and roll back.
+- The write counter rolls back on 429, and revoke/delete bypass it.
+- The key cap now covers both active and total keys.
+- `parseScaledDecimal` rounds half-up without double rounding, and its bounds are correct.
+- Sequential queries replace the old `Promise.all` on a single client.
+
+### Rebuttal with full existing context
+
+The omitted throttle body already holds pg_advisory_xact_lock(hashtext('civicbid-create-throttle')) on the same transaction/connection through count and insert. Both audit exemption action strings match their callers exactly, and authentication writes no audit event before them. UI source inspection confirms stageOf passes the current-approval boolean and the approval modal submits the displayed packet.hash without refetching inside confirmation. Added regressions for concurrent final workspace slot and audit-cap escape actions; final remote CI executes them. Migration now logs existingMigrationLedgerRows before schema creation so first production migration can evidence zero ledger rows without weakening checksum refusal.
+
+### Actual Claude response to rebuttal
+
+Session 675e3903-f9af-4b3a-9269-252f4c95d6cd:
+
+**Retraction: confirmed.** `pg_advisory_xact_lock(hashtext('civicbid-create-throttle'))` runs after `BEGIN` on the same connection and is held until `COMMIT` or `ROLLBACK`. That lock covers the purge, the `count(*)`, and the insert, so two concurrent creates at 19 cannot both pass the cap. Your exactly-one-201 and one-429 regression tests that directly. I withdraw the create-cap race finding.
+
+**Also confirmed, no longer blockers:**
+- **Audit exemptions:** the strings `key.revoked` and `workspace.deletionRequested` match the callers exactly. Revoke and delete with 10,000 seeded rows return 200, and ordinary writes return 413.
+- **Approval binding:** the modal submits `expectedManifestHash: packet.hash` from the packet it displays, with no refetch inside the confirmation. Refresh is a separate explicit action, so the stale-approval concern is resolved.
+- **Migration:** the ledger-row logging and fail-closed checksum check are sound.
+
+**Remaining blockers: none.**
+
+**Non-blocking notes:**
+1. **Audit cap overshoot.** `appendAudit` counts rows and then inserts. If ordinary writes don't already serialize per workspace (for example a `FOR UPDATE` on the workspace row or a revision CAS before the audit write), concurrent writers can push past 10,000 by the number of concurrent writers. That is harmless for a soft cap.
+2. **Exempt-path growth.** Revokes are bounded because key creation is capped. Check that `workspace.deletionRequested` is idempotent or terminal, so repeated delete calls can't grow the audit table without limit.
+3. **Throttle rollback.** A request rejected with 429 or `WORKSPACE_CAP` rolls back its own bucket increment. Rejected attempts therefore don't consume quota. That seems intended, but it should be a conscious choice.
+4. **Header fallback.** An array-valued IP header falls back to the `'shared'` bucket, which caps those users at 10 per hour. This fails closed, which is acceptable.
+
+### Final disposition
+
+No remaining Claude backend blockers. The cap-race finding was explicitly withdrawn after full-context inspection. Ordinary writes already serialize via workspace FOR UPDATE, so audit caps are checked under the same lock. Deletion immediately expires the workspace and revokes every key, making that escape action terminal. Rejected transactions deliberately roll back quota counters. Missing/array-valued trusted IP headers deliberately share the fail-closed bucket. Final remote tests remain required before release; reviewer comments are code review, not execution evidence.

@@ -16,6 +16,9 @@ const client=new pg.Client({connectionString:dsn});
 try{
  await client.connect();
  await client.query("SELECT pg_advisory_lock(hashtext('civicbid-migrations'))");
+ const ledger=await client.query("SELECT to_regclass('public.civicbid_schema_migrations') IS NOT NULL AS present");
+ const existing=ledger.rows[0].present?await client.query('SELECT count(*)::int AS n FROM civicbid_schema_migrations'):{rows:[{n:0}]};
+ console.log(JSON.stringify({existingMigrationLedgerRows:existing.rows[0].n}));
  await client.query('CREATE TABLE IF NOT EXISTS civicbid_schema_migrations(version text PRIMARY KEY,checksum text,applied_at timestamptz NOT NULL DEFAULT now())');
  await client.query('ALTER TABLE civicbid_schema_migrations ADD COLUMN IF NOT EXISTS checksum text');
  for(const name of (await readdir(new URL('../migrations/',import.meta.url))).filter(x=>/^\d+.*\.sql$/.test(x)).sort()){
