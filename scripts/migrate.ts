@@ -1,20 +1,16 @@
 import pg from 'pg';
-import {randomBytes,pbkdf2Sync,createHmac,createHash} from 'node:crypto';
+import {randomBytes,createHash} from 'node:crypto';
+import {migrationConnection,applyDatabasePassword,assertProviderTransport} from './database-passwords.js';
 import {readFile,readdir} from 'node:fs/promises';
 const dsn=process.env.MIGRATION_DATABASE_URL;
 const password=process.env.RUNTIME_DATABASE_PASSWORD;
 if(!password||!/^[\x21-\x7e]{16,200}$/.test(password))throw new Error('RUNTIME_DATABASE_PASSWORD must be16-200printable ASCII characters');
 if(!dsn)throw new Error('MIGRATION_DATABASE_URL is required');
-function scramVerifier(secret:string){
- const salt=randomBytes(16),iterations=4096,salted=pbkdf2Sync(secret,salt,iterations,32,'sha256');
- const clientKey=createHmac('sha256',salted).update('Client Key').digest();
- const storedKey=createHash('sha256').update(clientKey).digest('base64');
- const serverKey=createHmac('sha256',salted).update('Server Key').digest('base64');
- return 'SCRAM-SHA-256$'+iterations+':'+salt.toString('base64')+'$'+storedKey+':'+serverKey;
-}
-const client=new pg.Client({connectionString:dsn});
+const connection=migrationConnection(dsn);
+const client=new pg.Client(connection.config);
 try{
  await client.connect();
+ assertProviderTransport(connection.provider,(client as unknown as {connection?:{stream?:unknown}}).connection?.stream);
  await client.query("SELECT pg_advisory_lock(hashtext('civicbid-migrations'))");
  const ledger=await client.query("SELECT to_regclass('public.civicbid_schema_migrations') IS NOT NULL AS present");
  const existing=ledger.rows[0].present?await client.query('SELECT count(*)::int AS n FROM civicbid_schema_migrations'):{rows:[{n:0}]};
@@ -37,16 +33,12 @@ try{
  try{
   const unsafe=await client.query("SELECT pg_has_role('civicbid_app',current_user,'MEMBER') AS member,(SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls OR rolinherit FROM pg_roles WHERE rolname='civicbid_app') AS unsafe,(SELECT count(*) FROM pg_auth_members WHERE member='civicbid_app'::regrole) AS memberships");
   if(unsafe.rows[0].member||unsafe.rows[0].unsafe||Number(unsafe.rows[0].memberships)!==0)throw new Error('runtime role isolation assertion failed');
-  const verifier=scramVerifier(password);
-  const sql=await client.query("SELECT format('ALTER ROLE civicbid_app LOGIN PASSWORD %L',$1::text) AS sql",[verifier]);
-  await client.query(sql.rows[0].sql);
+  await applyDatabasePassword(client,password,connection.provider,'civicbid_app',true);
   await client.query('COMMIT');
  }catch(e){await client.query('ROLLBACK');throw e;}
  const rotate=process.env.ROTATE_MIGRATION_OWNER_ON_SUCCESS==='1';
  if(rotate){
-  const rotatedVerifier=scramVerifier(randomBytes(32).toString('base64url'));
-  const rotateSql=await client.query("SELECT format('ALTER ROLE %I PASSWORD %L',current_user,$1::text) AS sql",[rotatedVerifier]);
-  await client.query(rotateSql.rows[0].sql);
+  await applyDatabasePassword(client,randomBytes(32).toString('base64url'),connection.provider,null);
  }
  console.log(JSON.stringify({runtimeRoleIsolated:true,migrationComplete:true,migrationOwnerRotated:rotate}));
 }catch(e){
